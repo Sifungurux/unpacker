@@ -34,7 +34,7 @@ References may be `repo:tag`, `repo@sha256:...`, or `repo:tag@sha256:...` — or
 
 ## Key Facts
 
-- This is the Go successor to the Python CLI in `../artifact-unpack` (same problem space, different implementation) — confirm with the user which one is the deployed/maintained version before extending either
+- This is the Go successor to an earlier Python CLI (artifact-unpack), which is retired. This repo is the maintained version; extend it directly.
 - `-k/--insecure` means plain HTTP on the oras path and unverified TLS on the crane path — two different things, one flag. Never default this on, it's meant for local/dev registries only. It does **not** by itself permit credentials over plain HTTP; that needs `--insecure-allow-credentials`
 - Credentials: `UNPACKER_USERNAME`/`UNPACKER_PASSWORD` (the unprefixed `USERNAME`/`PASSWORD` still work but warn — Windows and many CI images set them)
 - `--mediatype` matches a full media type exactly, or a bare word against a whole component of it — not a raw substring
