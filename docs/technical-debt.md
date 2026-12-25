@@ -358,7 +358,7 @@ Add a test that a layout whose declared layer sizes exceed --max-total-bytes is 
 umoci is invoked, and confirm it fails without the guard.
 ```
 
-### D15 · ⛔ open · No timeout and no signal handling
+### D15 · ✅ done (hardening-2026-12, F2) · No timeout and no signal handling
 
 **What.** `main.go` builds `context.Background()` and passes it to every network call. A
 registry that accepts a connection and then stalls hangs the process indefinitely. In a
@@ -576,7 +576,7 @@ Four small leftovers in unpacker, from the 2026-08-31 review's P3. Do them as se
   `SUITES=mediatype` making its prerequisites mandatory rather than a reason to skip. The
   container half remains out, deliberately.
 - **D14** — `runUmoci` outside the limit system.
-- **D15** — no timeout, no signal handling.
+- ~~**D15** — no timeout, no signal handling.~~ Done, see `hardening-2026-12.md` F2.
 - **D16** — unsigned releases, unpinned actions.
 - **D17** — notation. Needs a decision on whether anything in the estate signs with it.
 - **D18** — subjectless referrer; needs registry evidence before tightening.
@@ -586,7 +586,6 @@ Four small leftovers in unpacker, from the 2026-08-31 review's P3. Do them as se
 
 ## Suggested order
 
-1. **D15** — timeout and signals. Cheap, and the failure it prevents is a wedged scheduled job.
 2. **D16** — sign the releases. Mostly workflow work, no code risk, and the credibility argument
    writes itself now that v0.9.0 verifies signatures.
 3. **D14** — bound the umoci path, with honest wording about what the bound covers.

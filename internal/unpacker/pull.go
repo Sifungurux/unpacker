@@ -47,6 +47,9 @@ func Pull(ctx context.Context, cfg *Config) (string, error) {
 		log.Printf("resolved %s to %s", cfg.Image, orasDigest)
 		return orasDigest, nil
 	}
+	if ctx.Err() != nil {
+		return "", orasErr // out of time: a second attempt cannot succeed
+	}
 
 	log.Printf("oras failed (%v) — falling back to go-containerregistry", orasErr)
 	if err := os.RemoveAll(tmpDir); err != nil {

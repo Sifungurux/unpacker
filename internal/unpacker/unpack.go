@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -144,7 +145,7 @@ func parseLayers(manifestBytes []byte, reserved ...string) ([]layer, error) {
 // The output directory appears only once the unpack has fully succeeded: a
 // half-extracted image/ left behind by a failed run reads as a complete
 // artifact to anything that looks at the directory rather than the exit code.
-func Unpack(cfg *Config) error {
+func Unpack(ctx context.Context, cfg *Config) error {
 	imageDir := filepath.Join(cfg.OutputDir, "image")
 	stagingDir := filepath.Join(cfg.OutputDir, ".image.staging")
 
@@ -154,7 +155,7 @@ func Unpack(cfg *Config) error {
 		return fmt.Errorf("clear staging dir: %w", err)
 	}
 
-	if err := unpackInto(cfg, stagingDir); err != nil {
+	if err := unpackInto(ctx, cfg, stagingDir); err != nil {
 		os.RemoveAll(stagingDir) //nolint:errcheck // already returning an error
 		return err
 	}
@@ -169,7 +170,7 @@ func Unpack(cfg *Config) error {
 	return nil
 }
 
-func unpackInto(cfg *Config, imageDir string) error {
+func unpackInto(ctx context.Context, cfg *Config, imageDir string) error {
 	tmpDir := filepath.Join(cfg.OutputDir, "tmp")
 	// Resolved once here; everything below takes limits that are already
 	// defaulted, so no inner step can re-apply them to a running budget.
@@ -203,12 +204,12 @@ func unpackInto(cfg *Config, imageDir string) error {
 	// hasBlobs: OCI layout with blobs/sha256/ structure (crane output or oras with digest naming)
 	if hasTar || hasBlobs {
 		if len(allowed) > 0 {
-			return extractLayers(tmpDir, imageDir, allowed, lim)
+			return extractLayers(ctx, tmpDir, imageDir, allowed, lim)
 		}
-		return runUmoci(tmpDir, imageDir)
+		return runUmoci(ctx, tmpDir, imageDir)
 	}
 
-	return CopyFiles(tmpDir, imageDir, lim)
+	return CopyFiles(ctx, tmpDir, imageDir, lim)
 }
 
 // allowedMediaType reports whether mediaType is covered by --mediatype.
@@ -255,7 +256,7 @@ func mediaTypeComponents(mediaType string) []string {
 // extractLayers extracts every allowed layer into imageDir in manifest order,
 // so a later layer overwrites an earlier one exactly as an image would.
 // lim must already be resolved by withDefaults.
-func extractLayers(tmpDir, imageDir string, layers []layer, lim Limits) error {
+func extractLayers(ctx context.Context, tmpDir, imageDir string, layers []layer, lim Limits) error {
 	if err := os.MkdirAll(imageDir, 0755); err != nil {
 		return fmt.Errorf("create image dir: %w", err)
 	}
@@ -267,7 +268,7 @@ func extractLayers(tmpDir, imageDir string, layers []layer, lim Limits) error {
 		if err != nil {
 			return err
 		}
-		written, err := extractTar(src, imageDir, budget)
+		written, err := extractTar(ctx, src, imageDir, budget)
 		if err != nil {
 			return fmt.Errorf("extract layer %s: %w", l.Digest, err)
 		}
@@ -325,15 +326,15 @@ func dirExists(path string) bool {
 
 // ExtractTar extracts a .tar.gz file to destDir, bounded by lim. A zero-value
 // lim resolves to the defaults. Exported for testing.
-func ExtractTar(tarPath, destDir string, lim Limits) error {
-	_, err := extractTar(tarPath, destDir, lim.withDefaults())
+func ExtractTar(ctx context.Context, tarPath, destDir string, lim Limits) error {
+	_, err := extractTar(ctx, tarPath, destDir, lim.withDefaults())
 	return err
 }
 
 // extractTar is ExtractTar plus the number of bytes written, so a caller
 // extracting several layers can share one budget between them. lim must
 // already be resolved by withDefaults.
-func extractTar(tarPath, destDir string, lim Limits) (int64, error) {
+func extractTar(ctx context.Context, tarPath, destDir string, lim Limits) (int64, error) {
 	f, err := os.Open(tarPath)
 	if err != nil {
 		return 0, fmt.Errorf("open tar: %w", err)
@@ -346,7 +347,9 @@ func extractTar(tarPath, destDir string, lim Limits) (int64, error) {
 	}
 	defer closeStream()
 
-	tr := tar.NewReader(stream)
+	// Wrapped here so that every read is covered, including the ones tar makes
+	// itself to skip the body of an entry nothing below extracts.
+	tr := tar.NewReader(ctxReader{ctx, stream})
 	cleanDest := filepath.Clean(destDir) + string(os.PathSeparator)
 
 	var entries int
@@ -503,9 +506,9 @@ func describeSkipped(skipped map[byte]int) string {
 	return strings.Join(parts, ", ")
 }
 
-func runUmoci(tmpDir, imageDir string) error {
+func runUmoci(ctx context.Context, tmpDir, imageDir string) error {
 	args := []string{"--log", "error", "raw", "unpack", "--rootless", "--image", tmpDir, imageDir}
-	cmd := exec.Command("umoci", args...)
+	cmd := exec.CommandContext(ctx, "umoci", args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("umoci failed: %w\n%s", err, out)
@@ -520,7 +523,7 @@ func runUmoci(tmpDir, imageDir string) error {
 // the same way extraction is: the copy path handles blobs that are not
 // archives, but "not an archive" is not a reason to write unbounded content.
 // A zero-value lim resolves to the defaults. Exported for testing.
-func CopyFiles(srcDir, destDir string, lim Limits) error {
+func CopyFiles(ctx context.Context, srcDir, destDir string, lim Limits) error {
 	lim = lim.withDefaults()
 
 	if err := os.MkdirAll(destDir, 0755); err != nil {
@@ -559,7 +562,7 @@ func CopyFiles(srcDir, destDir string, lim Limits) error {
 		if remaining := lim.MaxTotalBytes - total; remaining < allowed {
 			allowed = remaining
 		}
-		n, copyErr := io.Copy(dst, io.LimitReader(src, allowed+1))
+		n, copyErr := io.Copy(dst, io.LimitReader(ctxReader{ctx, src}, allowed+1))
 		src.Close()
 		if copyErr == nil {
 			copyErr = dst.Sync()
@@ -583,6 +586,20 @@ func CopyFiles(srcDir, destDir string, lim Limits) error {
 		log.Printf("copied %s", entry.Name())
 	}
 	return nil
+}
+
+// ctxReader stops a copy once ctx is done. File I/O does not look at a context,
+// so without this --timeout and Ctrl-C would do nothing during extraction.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 // Compression handling.

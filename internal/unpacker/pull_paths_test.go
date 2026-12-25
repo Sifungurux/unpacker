@@ -122,7 +122,7 @@ func TestPull_TitleCannotEscapeTmp(t *testing.T) {
 				t.Errorf("tmp/%s does not hold the blob: %v", wantName, err)
 			}
 			// blobPath looks the blob up again by the same title
-			if err := Unpack(cfg); err != nil {
+			if err := Unpack(context.Background(), cfg); err != nil {
 				t.Fatalf("a pulled artifact should unpack: %v", err)
 			}
 			if got, _ := os.ReadFile(filepath.Join(cfg.OutputDir, "image", "ok.txt")); string(got) != "payload" {
@@ -185,7 +185,7 @@ func TestPull_CollidingTitlesKeepBothLayers(t *testing.T) {
 			if _, err := pullWithOras(context.Background(), cfg, tmpDir); err != nil {
 				t.Fatalf("pull: %v", err)
 			}
-			if err := Unpack(cfg); err != nil {
+			if err := Unpack(context.Background(), cfg); err != nil {
 				t.Fatalf("Unpack: %v", err)
 			}
 			for file, want := range map[string]string{"first.txt": "one", "second.txt": "two"} {

@@ -74,3 +74,19 @@ because `govulncheck` is part of the gate.
 1.3.0. The 1.4.0 to 1.4.2 release notes list no fix to bare-key verification.
 
 **Before.** `govulncheck`: 16 vulnerabilities. **After.** None. Gate: no new failures.
+
+## F2: no timeout, no signal handling · High · closed (ledger D15)
+
+**What.** Every network call ran under `context.Background()`, so a stalled registry held the job
+forever. Extraction, copying, umoci and trust resolution took no context at all, so cancelling only
+the network calls would have made those phases immune to Ctrl-C.
+
+**Change.** `--timeout` (default 10m) and SIGINT/SIGTERM cancel one context that every phase reads.
+The error names the timeout or the signal. A timeout exits 6. A second signal kills at once.
+
+**Before.** The old binary against a listener that never answers was still running after 10s, and on
+SIGTERM exited 143 with no `result.json`.
+**After.** `TestTimeout_StalledRegistry`, `TestSignal_IsNamed`, `TestTimeout_MustBePositive`,
+`TestUnpack_StopsWhenCancelled` (tar, umoci, copy) and `TestVerify_StopsWhenCancelled` pass. These
+tests need the new flag and signatures, so on the parent they fail to build or to parse the flag. The
+hang above is the real "before".

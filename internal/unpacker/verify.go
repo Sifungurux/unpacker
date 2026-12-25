@@ -1,6 +1,7 @@
 package unpacker
 
 import (
+	"context"
 	"crypto"
 	"crypto/x509"
 	"encoding/hex"
@@ -129,6 +130,31 @@ func trustedMaterial(v VerifyConfig) (root.TrustedMaterial, string, error) {
 	}
 }
 
+// trustedMaterialWithin is trustedMaterial bounded by ctx. The TUF client takes
+// no context, so its fetch is abandoned rather than cancelled; the process is
+// about to exit in that case.
+func trustedMaterialWithin(ctx context.Context, v VerifyConfig) (root.TrustedMaterial, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", fmt.Errorf("resolve trust material: %w", err)
+	}
+	type resolved struct {
+		tm     root.TrustedMaterial
+		source string
+		err    error
+	}
+	done := make(chan resolved, 1)
+	go func() {
+		tm, source, err := trustedMaterial(v)
+		done <- resolved{tm, source, err}
+	}()
+	select {
+	case r := <-done:
+		return r.tm, r.source, r.err
+	case <-ctx.Done():
+		return nil, "", fmt.Errorf("resolve trust material: %w", ctx.Err())
+	}
+}
+
 // publicKeyMaterial builds trust from a bare cosign public key. There is no
 // certificate chain and no trusted root involved, which is why combining
 // --verify-cosign-key with a trust-root flag is rejected outright.
@@ -220,7 +246,7 @@ func observerOptions(tm root.TrustedMaterial) ([]verify.VerifierOption, string, 
 // bundles are the sigstore bundles FetchReferrers already wrote to disk. Every
 // one of them has been digest-verified against its descriptor and checked to
 // name resolvedDigest as its subject before it gets here.
-func Verify(cfg *Config, resolvedDigest string, result *Result) (*Verification, error) {
+func Verify(ctx context.Context, cfg *Config, resolvedDigest string, result *Result) (*Verification, error) {
 	v := cfg.Verify
 	rec := &Verification{
 		Mode:       "keyless",
@@ -238,7 +264,7 @@ func Verify(cfg *Config, resolvedDigest string, result *Result) (*Verification, 
 		return rec, fmt.Errorf("parse resolved digest %q: %w", resolvedDigest, err)
 	}
 
-	sv, err := newSignatureVerifier(v, subject)
+	sv, err := newSignatureVerifier(ctx, v, subject)
 	if err != nil {
 		return rec, err
 	}
@@ -305,8 +331,8 @@ type signatureVerifier struct {
 	timestampSource string
 }
 
-func newSignatureVerifier(v VerifyConfig, subject digest.Digest) (*signatureVerifier, error) {
-	tm, source, err := trustedMaterial(v)
+func newSignatureVerifier(ctx context.Context, v VerifyConfig, subject digest.Digest) (*signatureVerifier, error) {
+	tm, source, err := trustedMaterialWithin(ctx, v)
 	if err != nil {
 		return nil, err
 	}

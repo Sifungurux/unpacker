@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -74,7 +75,7 @@ func TestExtractTar(t *testing.T) {
 	destDir := t.TempDir()
 
 	// zero-value Limits: every field falls back to its default
-	if err := ExtractTar(tarPath, destDir, Limits{}); err != nil {
+	if err := ExtractTar(context.Background(), tarPath, destDir, Limits{}); err != nil {
 		t.Fatalf("ExtractTar: %v", err)
 	}
 
@@ -93,7 +94,7 @@ func TestCopyFiles(t *testing.T) {
 	os.WriteFile(filepath.Join(src, "b.txt"), []byte("bbb"), 0644)
 
 	dest := t.TempDir()
-	if err := CopyFiles(src, dest, Limits{}); err != nil {
+	if err := CopyFiles(context.Background(), src, dest, Limits{}); err != nil {
 		t.Fatalf("CopyFiles: %v", err)
 	}
 
@@ -107,7 +108,7 @@ func TestCopyFiles(t *testing.T) {
 func TestExtractTar_PathTraversal(t *testing.T) {
 	tarPath := makeTarGzEntries(t, tarEntry{name: "../escape.txt", body: []byte("bad")})
 
-	err := ExtractTar(tarPath, t.TempDir(), Limits{})
+	err := ExtractTar(context.Background(), tarPath, t.TempDir(), Limits{})
 	if err == nil {
 		t.Error("expected path traversal error, got nil")
 	}
@@ -122,7 +123,7 @@ func TestExtractTar_RejectsOversizedFile(t *testing.T) {
 	tarPath := makeTarGzEntries(t, tarEntry{name: "big.bin", body: bytes.Repeat([]byte("A"), 5000)})
 	destDir := t.TempDir()
 
-	err := ExtractTar(tarPath, destDir, Limits{
+	err := ExtractTar(context.Background(), tarPath, destDir, Limits{
 		MaxFileBytes:  limit,
 		MaxTotalBytes: 1 << 20,
 		MaxEntries:    10,
@@ -148,7 +149,7 @@ func TestExtractTar_RejectsOversizedTotal(t *testing.T) {
 		tarEntry{name: "c.bin", body: bytes.Repeat([]byte("C"), 400)},
 	)
 
-	err := ExtractTar(tarPath, t.TempDir(), Limits{
+	err := ExtractTar(context.Background(), tarPath, t.TempDir(), Limits{
 		MaxFileBytes:  1000,
 		MaxTotalBytes: 1000,
 		MaxEntries:    10,
@@ -168,7 +169,7 @@ func TestExtractTar_RejectsTooManyEntries(t *testing.T) {
 	}
 	tarPath := makeTarGzEntries(t, entries...)
 
-	err := ExtractTar(tarPath, t.TempDir(), Limits{
+	err := ExtractTar(context.Background(), tarPath, t.TempDir(), Limits{
 		MaxFileBytes:  1 << 20,
 		MaxTotalBytes: 1 << 20,
 		MaxEntries:    3,
@@ -196,7 +197,7 @@ func TestExtractTar_StripsSpecialModeBits(t *testing.T) {
 	tarPath := makeTarGzEntries(t, tarEntry{name: "rooted", mode: 0o4755})
 	destDir := t.TempDir()
 
-	if err := ExtractTar(tarPath, destDir, Limits{}); err != nil {
+	if err := ExtractTar(context.Background(), tarPath, destDir, Limits{}); err != nil {
 		t.Fatalf("ExtractTar: %v", err)
 	}
 
@@ -262,7 +263,7 @@ func TestUnpack_ExtractsEveryMatchingLayer(t *testing.T) {
 		map[string]string{"layer1.tgz": one, "layer2.tgz": two})
 
 	cfg := &Config{OutputDir: outputDir, AllowedTypes: []string{"flux", "helm"}}
-	if err := Unpack(cfg); err != nil {
+	if err := Unpack(context.Background(), cfg); err != nil {
 		t.Fatalf("Unpack: %v", err)
 	}
 
@@ -292,7 +293,7 @@ func TestUnpack_LaterLayerWins(t *testing.T) {
 		map[string]string{"layer1.tgz": one, "layer2.tgz": two})
 
 	cfg := &Config{OutputDir: outputDir, AllowedTypes: []string{"flux"}}
-	if err := Unpack(cfg); err != nil {
+	if err := Unpack(context.Background(), cfg); err != nil {
 		t.Fatalf("Unpack: %v", err)
 	}
 
@@ -322,7 +323,7 @@ func TestUnpack_TotalLimitIsSharedAcrossLayers(t *testing.T) {
 		AllowedTypes: []string{"flux"},
 		Limits:       Limits{MaxTotalBytes: 600, MaxFileBytes: 500, MaxEntries: 10},
 	}
-	err := Unpack(cfg)
+	err := Unpack(context.Background(), cfg)
 	if err == nil {
 		t.Fatal("expected the shared byte budget to be exceeded across two layers")
 	}
@@ -377,7 +378,7 @@ func TestUnpack_FailureLeavesNoImageDir(t *testing.T) {
 		AllowedTypes: []string{"flux"},
 		Limits:       Limits{MaxTotalBytes: 600, MaxFileBytes: 500, MaxEntries: 10},
 	}
-	if err := Unpack(cfg); err == nil {
+	if err := Unpack(context.Background(), cfg); err == nil {
 		t.Fatal("expected the extraction to fail")
 	}
 
@@ -411,7 +412,7 @@ func TestUnpack_ReplacesPreviousOutput(t *testing.T) {
 	}
 
 	cfg := &Config{OutputDir: outputDir, AllowedTypes: []string{"flux"}}
-	if err := Unpack(cfg); err != nil {
+	if err := Unpack(context.Background(), cfg); err != nil {
 		t.Fatalf("Unpack: %v", err)
 	}
 
@@ -429,7 +430,7 @@ func TestCopyFiles_RespectsLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := CopyFiles(src, t.TempDir(), Limits{MaxFileBytes: 1000, MaxTotalBytes: 1 << 20, MaxEntries: 10})
+	err := CopyFiles(context.Background(), src, t.TempDir(), Limits{MaxFileBytes: 1000, MaxTotalBytes: 1 << 20, MaxEntries: 10})
 	if err == nil {
 		t.Fatal("expected the per-file limit to be enforced")
 	}
@@ -444,7 +445,7 @@ func TestCopyFiles_RespectsLimits(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	err = CopyFiles(src2, t.TempDir(), Limits{MaxFileBytes: 1000, MaxTotalBytes: 1000, MaxEntries: 10})
+	err = CopyFiles(context.Background(), src2, t.TempDir(), Limits{MaxFileBytes: 1000, MaxTotalBytes: 1000, MaxEntries: 10})
 	if err == nil {
 		t.Fatal("expected the total limit to be enforced")
 	}
@@ -521,7 +522,7 @@ func TestExtractTar_SupportedCompressions(t *testing.T) {
 			tarPath := makeTarCompressed(t, compress, tarEntry{name: "hello.txt", body: []byte("hello " + compress)})
 			destDir := t.TempDir()
 
-			if err := ExtractTar(tarPath, destDir, Limits{}); err != nil {
+			if err := ExtractTar(context.Background(), tarPath, destDir, Limits{}); err != nil {
 				t.Fatalf("ExtractTar(%s): %v", compress, err)
 			}
 			got, err := os.ReadFile(filepath.Join(destDir, "hello.txt"))
@@ -542,7 +543,7 @@ func TestExtractTar_UnsupportedCompressionIsNamed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := ExtractTar(path, t.TempDir(), Limits{})
+	err := ExtractTar(context.Background(), path, t.TempDir(), Limits{})
 	if err == nil {
 		t.Fatal("expected an error for an unsupported compression")
 	}
@@ -596,7 +597,7 @@ func TestExtractTar_SkipsLinkAndDeviceEntries(t *testing.T) {
 	}
 
 	destDir := t.TempDir()
-	if err := ExtractTar(tarPath, destDir, Limits{MaxFileBytes: 1 << 20, MaxTotalBytes: 1 << 20, MaxEntries: 100}); err != nil {
+	if err := ExtractTar(context.Background(), tarPath, destDir, Limits{MaxFileBytes: 1 << 20, MaxTotalBytes: 1 << 20, MaxEntries: 100}); err != nil {
 		t.Fatalf("unsupported entries should be skipped, not fatal: %v", err)
 	}
 
@@ -624,7 +625,7 @@ func TestExtractTar_ClampsAwkwardModes(t *testing.T) {
 		tarEntry{name: "unreadable.txt", mode: 0000, body: []byte("y")},
 	)
 	destDir := t.TempDir()
-	if err := ExtractTar(tarPath, destDir, Limits{}); err != nil {
+	if err := ExtractTar(context.Background(), tarPath, destDir, Limits{}); err != nil {
 		t.Fatalf("ExtractTar: %v", err)
 	}
 
@@ -666,7 +667,7 @@ func TestExtractTar_ClampsDirectoryModes(t *testing.T) {
 	}
 
 	destDir := t.TempDir()
-	if err := ExtractTar(tarPath, destDir, Limits{}); err != nil {
+	if err := ExtractTar(context.Background(), tarPath, destDir, Limits{}); err != nil {
 		t.Fatalf("ExtractTar: %v", err)
 	}
 	info, err := os.Stat(filepath.Join(destDir, "wide"))

@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -18,7 +21,7 @@ func main() {
 	// Distinct codes let a pipeline branch on why a run failed without
 	// parsing stderr, which breaks the first time a message is reworded.
 	// Anything unclassified is still 1.
-	if err := rootCmd().Execute(); err != nil {
+	if err := rootCmd().ExecuteContext(context.Background()); err != nil {
 		os.Exit(unpacker.ExitCode(err))
 	}
 }
@@ -36,6 +39,7 @@ func rootCmd() *cobra.Command {
 	var maxEntries int
 	var maxReferrers int
 	var platform string
+	var timeout time.Duration
 	var verifyIdentity, verifyIssuer, verifyKey string
 	var verifyTrustedRoot, verifyTUFMirror, verifyTUFRoot string
 
@@ -54,6 +58,9 @@ func rootCmd() *cobra.Command {
 				TrustedRootPath:  verifyTrustedRoot,
 				TUFMirror:        verifyTUFMirror,
 				TUFRootPath:      verifyTUFRoot,
+			}
+			if timeout <= 0 {
+				return fmt.Errorf("--timeout must be positive, got %s", timeout)
 			}
 			// Before anything that touches the network: a contradictory flag
 			// set should say so, not fail later on credentials and leave the
@@ -85,7 +92,14 @@ func rootCmd() *cobra.Command {
 				},
 			}
 
-			ctx := context.Background()
+			sigCtx, stopSignals := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stopSignals()
+			// Once one signal has been taken, a second gets the default action:
+			// an operator pressing Ctrl-C twice wants out, not a clean-up.
+			context.AfterFunc(sigCtx, stopSignals)
+			ctx, cancel := context.WithTimeoutCause(sigCtx, timeout,
+				fmt.Errorf("%w after %s (--timeout)", unpacker.ErrTimeout, timeout))
+			defer cancel()
 
 			result := &unpacker.Result{Image: image, Referrers: []unpacker.Referrer{}}
 
@@ -94,6 +108,13 @@ func rootCmd() *cobra.Command {
 			// *previous* run's file in place, and a consumer reading the file
 			// rather than the exit code reads a failure as the last success.
 			fail := func(stage string, cause error) error {
+				if ctx.Err() != nil {
+					// Name what ended the run, not just what it interrupted:
+					// "context canceled" is the same text for a wedged
+					// registry and for an operator's Ctrl-C. %v, so the
+					// interrupted call cannot decide the exit code.
+					cause = fmt.Errorf("%w: %v", context.Cause(ctx), cause)
+				}
 				result.Error = &unpacker.ResultError{Stage: stage, Message: cause.Error()}
 				if writeErr := unpacker.WriteResult(cfg, result); writeErr != nil {
 					// Report the original failure; mention that the record of
@@ -128,7 +149,7 @@ func rootCmd() *cobra.Command {
 			// publishes image/ by renaming a staging directory, so a refused
 			// signature must be refused before that happens.
 			if verifyCfg.Requested() {
-				record, verifyErr := unpacker.Verify(cfg, resolved, result)
+				record, verifyErr := unpacker.Verify(ctx, cfg, resolved, result)
 				result.Verification = record
 				if verifyErr != nil {
 					return fail("verify", verifyErr)
@@ -138,7 +159,7 @@ func rootCmd() *cobra.Command {
 				}
 			}
 
-			if err := unpacker.Unpack(cfg); err != nil {
+			if err := unpacker.Unpack(ctx, cfg); err != nil {
 				return fail("unpack", err)
 			}
 
@@ -163,6 +184,8 @@ func rootCmd() *cobra.Command {
 		"Maximum number of entries in an archive")
 	cmd.Flags().IntVar(&maxReferrers, "max-referrers", unpacker.DefaultMaxReferrers,
 		"Maximum number of referrers to download for one image")
+	cmd.Flags().DurationVar(&timeout, "timeout", 10*time.Minute,
+		"Give up when the whole run takes longer than this")
 	cmd.Flags().StringVar(&platform, "platform", "",
 		"Platform to select from an image index, e.g. linux/arm64 (default: crane's, linux/amd64)")
 	cmd.Flags().StringVar(&verifyIdentity, "verify-cosign-identity", "",

@@ -26,6 +26,7 @@ Options:
       --max-file-bytes   int    Max bytes written for one file (default: 512 MiB)
       --max-entries      int    Max entries in an archive (default: 100000)
       --max-referrers    int    Max referrers to download for one image (default: 100)
+      --timeout          duration Give up when the whole run takes longer (default: 10m)
       --platform         string Platform to select from an image index, e.g. linux/arm64
       --verify-cosign-identity  string  Keyless: regex the Fulcio cert SAN must match
       --verify-cosign-oidc-issuer url   Keyless: required with the above
@@ -378,6 +379,7 @@ A scheduled run can branch on why it failed without parsing stderr.
 | 3 | credentials missing, wrong, or insufficient |
 | 4 | signature verification was requested and refused |
 | 5 | a `--max-*` limit was exceeded |
+| 6 | `--timeout` ran out |
 
 `result.json` is written on **every** terminating path, failures included, with
 an `error` object naming the stage (`pull`, `referrers`, `verify`, `unpack`)
@@ -385,6 +387,15 @@ and the message. Its absence on a successful run is the only difference in
 shape. Without this a failed run left the previous run's file in place, and a
 consumer reading the file rather than the exit code read a failure as the last
 success.
+
+## Timeout and signals
+
+`--timeout` (default `10m`) bounds the whole run, not each request. A registry
+that accepts a connection and then stalls fails the job with code 6 instead of
+holding the runner. SIGINT and SIGTERM also end the run cleanly: the staging
+directory is removed, `tmp/` is kept, and `result.json` records the failure. The
+message says which it was, `timed out after 10m0s (--timeout)` or the name of
+the signal. A second signal kills the process at once.
 
 ## Extracted file modes
 
