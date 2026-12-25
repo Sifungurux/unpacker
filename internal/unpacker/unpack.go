@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/klauspost/compress/zstd"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 // Config holds all runtime configuration passed from the CLI.
@@ -83,14 +84,55 @@ func (l Limits) withDefaults() Limits {
 	return l
 }
 
-type manifest struct {
-	Layers []layer `json:"layers"`
+type layer struct {
+	ocispec.Descriptor
+	file string // name under tmp/ on the oras path, one path element
 }
 
-type layer struct {
-	MediaType   string            `json:"mediaType"`
-	Digest      string            `json:"digest"`
-	Annotations map[string]string `json:"annotations"`
+// parseLayers reads a manifest's layers and decides what each is called on
+// disk. Pull and Unpack both go through here, so the name a blob is written
+// under and the name it is looked up by cannot disagree.
+//
+// Titles and digests both come from the registry. A title is reduced to a bare
+// file name, and a digest is validated before anything calls Encoded() on it:
+// go-digest checks nothing there, so "sha256:../x" yields "../x" and a digest
+// with no colon panics. reserved names, in lower case, are never handed out.
+func parseLayers(manifestBytes []byte, reserved ...string) ([]layer, error) {
+	var m struct {
+		Layers []ocispec.Descriptor `json:"layers"`
+	}
+	if err := json.Unmarshal(manifestBytes, &m); err != nil {
+		return nil, fmt.Errorf("parse manifest: %w", err)
+	}
+
+	// Every hash is reserved up front, so a title that spells out another
+	// layer's hash cannot take the name that layer falls back to. Names are
+	// compared case-folded because macOS file systems usually are.
+	taken := map[string]bool{}
+	for _, name := range reserved {
+		taken[name] = true
+	}
+	for _, d := range m.Layers {
+		if err := d.Digest.Validate(); err != nil {
+			return nil, fmt.Errorf("layer has an invalid digest %q: %w", d.Digest, err)
+		}
+		taken[strings.ToLower(d.Digest.Encoded())] = true
+	}
+
+	layers := make([]layer, 0, len(m.Layers))
+	for _, d := range m.Layers {
+		hex := d.Digest.Encoded()
+		name := safeFileName(d.Annotations[ocispec.AnnotationTitle], hex)
+		if taken[strings.ToLower(name)] {
+			name = hex
+		}
+		if name != filepath.Base(name) || !filepath.IsLocal(name) {
+			return nil, fmt.Errorf("layer %s resolves outside tmp dir", d.Digest)
+		}
+		taken[strings.ToLower(name)] = true
+		layers = append(layers, layer{Descriptor: d, file: name})
+	}
+	return layers, nil
 }
 
 // Unpack reads manifest.json from outputDir and extracts the artifact to outputDir/image/.
@@ -137,14 +179,14 @@ func unpackInto(cfg *Config, imageDir string) error {
 
 	manifestPath := filepath.Join(cfg.OutputDir, "manifest.json")
 	if data, err := os.ReadFile(manifestPath); err == nil {
-		var m manifest
-		if err := json.Unmarshal(data, &m); err != nil {
-			return fmt.Errorf("parse manifest: %w", err)
+		layers, err := parseLayers(data)
+		if err != nil {
+			return err
 		}
 		// Every matching layer is extracted, not just the first. An artifact
 		// can carry several blobs, and dropping the rest loses content with no
 		// error — the worst failure mode for something feeding an audit.
-		for _, l := range m.Layers {
+		for _, l := range layers {
 			if allowedMediaType(l.MediaType, cfg.AllowedTypes) {
 				allowed = append(allowed, l)
 			}
@@ -237,31 +279,15 @@ func extractLayers(tmpDir, imageDir string, layers []layer, lim Limits) error {
 	return nil
 }
 
-// blobPath finds where Pull put a layer's blob. oras names it by the title
-// annotation when there is one and by hex digest otherwise; the crane fallback
-// writes an OCI layout instead.
+// blobPath finds where Pull put a layer's blob: in an OCI layout on the crane
+// path, or under the name parseLayers chose on the oras path. The layout is
+// tried first because it is addressed by digest alone, so a title such as
+// "index.json" cannot point at one of the layout's own files.
 func blobPath(tmpDir string, l layer) (string, error) {
-	parts := strings.SplitN(l.Digest, ":", 2)
-	if len(parts) != 2 {
-		return "", fmt.Errorf("invalid digest format: %s", l.Digest)
-	}
-	algo, hex := parts[0], parts[1]
-
-	var candidates []string
-	if title := l.Annotations["org.opencontainers.image.title"]; title != "" {
-		candidates = append(candidates, filepath.Join(tmpDir, filepath.Base(filepath.Clean("/"+title))))
-	}
-	candidates = append(candidates,
-		filepath.Join(tmpDir, l.Digest),
-		filepath.Join(tmpDir, hex),
-		filepath.Join(tmpDir, "blobs", algo, hex),
-	)
-
-	cleanTmp := filepath.Clean(tmpDir) + string(os.PathSeparator)
-	for _, c := range candidates {
-		if !strings.HasPrefix(filepath.Clean(c)+string(os.PathSeparator), cleanTmp) {
-			return "", fmt.Errorf("layer %s resolves outside tmp dir", l.Digest)
-		}
+	for _, c := range []string{
+		filepath.Join(tmpDir, "blobs", l.Digest.Algorithm().String(), l.Digest.Encoded()),
+		filepath.Join(tmpDir, l.file),
+	} {
 		if _, err := os.Stat(c); err == nil {
 			return c, nil
 		}

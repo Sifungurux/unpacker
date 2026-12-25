@@ -291,17 +291,9 @@ func pullWithOras(ctx context.Context, cfg *Config, tmpDir string) (string, erro
 		return "", fmt.Errorf("write manifest.json: %w", err)
 	}
 
-	// parse layers from manifest
-	var m struct {
-		Layers []struct {
-			MediaType   string            `json:"mediaType"`
-			Digest      string            `json:"digest"`
-			Size        int64             `json:"size"`
-			Annotations map[string]string `json:"annotations"`
-		} `json:"layers"`
-	}
-	if err := json.Unmarshal(manifestBytes, &m); err != nil {
-		return "", fmt.Errorf("parse manifest: %w", err)
+	layers, err := parseLayers(manifestBytes)
+	if err != nil {
+		return "", err
 	}
 
 	// One budget for the whole pull: the total limit is shared across an
@@ -309,25 +301,8 @@ func pullWithOras(ctx context.Context, cfg *Config, tmpDir string) (string, erro
 	budget := newDownloadBudget(cfg.Limits)
 
 	// fetch each layer blob directly and write to tmpDir
-	for _, layer := range m.Layers {
-		filename := layer.Annotations["org.opencontainers.image.title"]
-		if filename == "" {
-			// fall back to hex digest as filename
-			parts := strings.SplitN(layer.Digest, ":", 2)
-			if len(parts) == 2 {
-				filename = parts[1]
-			} else {
-				filename = layer.Digest
-			}
-		}
-
-		layerDesc := ocispec.Descriptor{
-			MediaType: layer.MediaType,
-			Digest:    digest.Digest(layer.Digest),
-			Size:      layer.Size,
-		}
-
-		if err := fetchBlobToFile(ctx, repo, layerDesc, filepath.Join(tmpDir, filename), budget); err != nil {
+	for _, l := range layers {
+		if err := fetchBlobToFile(ctx, repo, l.Descriptor, filepath.Join(tmpDir, l.file), budget); err != nil {
 			return "", err
 		}
 	}

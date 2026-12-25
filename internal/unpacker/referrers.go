@@ -124,6 +124,11 @@ func FetchReferrers(ctx context.Context, cfg *Config, subjectDigest string) (*Re
 // A zero Referrer with a nil error means the referrer was skipped, not that
 // nothing went wrong.
 func downloadReferrer(ctx context.Context, repo content.Fetcher, desc ocispec.Descriptor, baseDir string, subject digest.Digest, budget *downloadBudget) (Referrer, error) {
+	// Digests name directories and files below, and Encoded() panics on a
+	// malformed one: see parseLayers.
+	if err := desc.Digest.Validate(); err != nil {
+		return Referrer{}, fmt.Errorf("referrer has an invalid digest %q: %w", desc.Digest, err)
+	}
 	if err := budget.charge(desc); err != nil {
 		return Referrer{}, fmt.Errorf("referrer %s: %w", desc.Digest, err)
 	}
@@ -135,10 +140,9 @@ func downloadReferrer(ctx context.Context, repo content.Fetcher, desc ocispec.De
 	}
 
 	var m struct {
-		ArtifactType string               `json:"artifactType"`
-		Config       ocispec.Descriptor   `json:"config"`
-		Layers       []ocispec.Descriptor `json:"layers"`
-		Subject      *ocispec.Descriptor  `json:"subject"`
+		ArtifactType string              `json:"artifactType"`
+		Config       ocispec.Descriptor  `json:"config"`
+		Subject      *ocispec.Descriptor `json:"subject"`
 	}
 	parseErr := json.Unmarshal(manifestBytes, &m)
 
@@ -196,15 +200,15 @@ func downloadReferrer(ctx context.Context, repo content.Fetcher, desc ocispec.De
 		return ref, nil
 	}
 
-	for i, layer := range m.Layers {
-		name := safeFileName(layer.Annotations[ocispec.AnnotationTitle], layer.Digest.Encoded())
-		if name == "" {
-			name = fmt.Sprintf("layer-%d", i)
-		}
-		if err := fetchBlobToFile(ctx, repo, layer, filepath.Join(dir, name), budget); err != nil {
+	layers, err := parseLayers(manifestBytes, "manifest.json")
+	if err != nil {
+		return Referrer{}, fmt.Errorf("referrer %s: %w", desc.Digest, err)
+	}
+	for _, l := range layers {
+		if err := fetchBlobToFile(ctx, repo, l.Descriptor, filepath.Join(dir, l.file), budget); err != nil {
 			return Referrer{}, fmt.Errorf("referrer %s: %w", desc.Digest, err)
 		}
-		ref.Files = append(ref.Files, name)
+		ref.Files = append(ref.Files, l.file)
 	}
 	return ref, nil
 }

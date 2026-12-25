@@ -16,7 +16,7 @@ a hostile or compromised registry. Severities use the driver's rubric:
 
 ## Gate: the contract suite
 
-`SUITES=contract ./scripts/test-integration.sh`, against `registry:2`. On unmodified code 34 checks
+`SUITES=contract ./scripts/test-integration.sh`, against `registry:2`. On unmodified code 36 checks
 pass and 6 fail:
 
 | Check | Cause | Closed by |
@@ -31,3 +31,26 @@ pass and 6 fail:
 One substitution: assertion 5 in the driver asks for `--verify-cosign-identity`. Keyless signing
 needs an OIDC identity and a live Fulcio, so the suite uses a key and the real `cosign` binary.
 That proves the gate. The keyless policy is covered by unit tests only, not end to end.
+
+## F1: registry-controlled file write via layer names · High · closed
+
+**What.** `pullWithOras` joined the layer's title annotation onto `tmp/` unchanged, so
+`../result.json` replaced the record of the run. Worse than the review thought, in three ways:
+
+- With no title, the name came from the layer **digest**, which is just as registry-controlled.
+  `sha256:../result.json` truncated and then deleted `result.json`. The driver said to leave that
+  fallback alone; keeping it as it was would have left the hole open.
+- A referrer layer whose digest had no colon panicked go-digest. A panic writes no `result.json`
+  and exits 2, which is the code for "not found".
+- On the referrers path a layer titled `manifest.json` replaced the referrer's own manifest, and
+  two layers with one title replaced each other.
+
+**Change.** `parseLayers` validates digests and names every blob. Pull, blob lookup and referrers all
+use it, so the written name and the looked-up name cannot drift apart. A collision, compared without
+case, falls back to the hex digest.
+
+**Before.** Failed: `TestPull_TitleCannotEscapeTmp` (3 of 4 cases; the good path passed),
+`TestPull_MalformedLayerDigestIsRefused`, `TestPull_CollidingTitlesKeepBothLayers`,
+`TestDownloadReferrer_MalformedDigestIsRefused` (one case panicked),
+`TestDownloadReferrer_LayersDoNotOverwriteEachOther`.
+**After.** All pass. Contract: 36 pass, the same 6 fail as on unmodified code.
