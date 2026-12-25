@@ -2,12 +2,17 @@ package unpacker
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/registry"
 	digest "github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 // One output directory per repository is how a monitor uses this. Anything a
@@ -108,5 +113,32 @@ func TestPull_RepeatedLayerIsFetchedOnce(t *testing.T) {
 	cfg, tmpDir := orasTestConfig(t, hostileRegistry(t, m, blobs)+"/test/twice:v1")
 	if _, err := pullWithOras(context.Background(), cfg, tmpDir); err != nil {
 		t.Fatalf("a repeated layer should pull: %v", err)
+	}
+}
+
+// A registry that never stops paging must hit the cap, not run until memory
+// or the timeout gives out.
+func TestFetchReferrers_EndlessPagingHitsTheCap(t *testing.T) {
+	var pages int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pages++
+		if pages > 50 {
+			http.Error(w, "enough", http.StatusTeapot)
+			return
+		}
+		w.Header().Set("Content-Type", ocispec.MediaTypeImageIndex)
+		w.Header().Set("Link", fmt.Sprintf(`<%s?page=%d>; rel="next"`, r.URL.Path, pages))
+		fmt.Fprintf(w, `{"schemaVersion":2,"mediaType":%q,"manifests":[{"mediaType":%q,"digest":%q,"size":2}]}`,
+			ocispec.MediaTypeImageIndex, ocispec.MediaTypeImageManifest, digest.FromString(fmt.Sprint(pages)))
+	}))
+	defer srv.Close()
+	cfg, _ := orasTestConfig(t, srv.Listener.Addr().String()+"/test/paging:v1")
+	cfg.MaxReferrers = 3
+	_, err := FetchReferrers(context.Background(), cfg, digest.FromString("subject").String())
+	if !errors.Is(err, ErrLimit) {
+		t.Errorf("error = %v after %d pages, want the --max-referrers limit", err, pages)
+	}
+	if pages > 5 {
+		t.Errorf("fetched %d pages past a cap of 3 referrers", pages)
 	}
 }

@@ -109,3 +109,15 @@ overwrite. A blob listed twice is fetched once.
 
 **Watch.** The default `--output-dir` is `.`, and these names are now cleared on every pull rather
 than only on the crane path. The README says so.
+
+## F18: referrer paging was unbounded · Medium · closed (found here)
+
+**What.** `--max-referrers` was checked after every page had been collected. A registry that always
+sends another `Link` header kept unpacker fetching and growing memory.
+
+**Change.** The cap is checked on each page, and duplicate digests are dropped. Endless *empty* pages
+are bounded by `--timeout` only. The code landed in the F3 commit, which touched the same function.
+This commit adds the test.
+
+**Before.** `TestFetchReferrers_EndlessPagingHitsTheCap` followed 51 pages with a cap of 3.
+**After.** Passes, stopping within 5.
