@@ -121,3 +121,23 @@ This commit adds the test.
 
 **Before.** `TestFetchReferrers_EndlessPagingHitsTheCap` followed 51 pages with a cap of 3.
 **After.** Passes, stopping within 5.
+
+## F4: metadata read outside the budget · Medium · closed
+
+**What.** The manifest was read before any limit existed, as reviewed. Three related gaps turned up:
+
+- After refusing a manifest, `Pull` retried through crane, whose own cap is 100 MiB.
+- An image **config** is also read into memory whole, but was held only to the 512 MiB file limit.
+- `charge` subtracted a **negative** declared size, which widened the budget. On the crane path one
+  such layer would have paid for any number of others.
+
+**Change.** `--max-manifest-bytes` (default 4 MiB) covers manifests, referrer manifests and image
+configs, and is charged before the body is read. Negative sizes are refused. A limit refusal is final.
+
+**Before.** `TestPull_OversizedManifestIsRefusedBeforeReading`: the registry sent 128 MiB over two
+requests. `TestDownloadBudget_RejectsNegativeSize`: a 100-byte budget grew to 1 TiB.
+`TestPull_CraneRejectsOversizedConfig` got past the budget.
+**After.** All pass.
+
+**Residual, Low.** When crane handles an image it fetches the manifest again, and its 100 MiB cap
+applies to that second response. That is bounded, but not by our flag.

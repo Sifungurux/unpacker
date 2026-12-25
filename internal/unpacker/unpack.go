@@ -57,6 +57,10 @@ const (
 	DefaultMaxTotalBytes int64 = 1 << 30   // 1 GiB
 	DefaultMaxFileBytes  int64 = 512 << 20 // 512 MiB
 	DefaultMaxEntries    int   = 100_000
+	// Manifests and image configs are read into memory whole and are
+	// kilobytes in practice. 4 MiB is what the OCI distribution spec asks
+	// registries to accept and what oras-go allows itself.
+	DefaultMaxManifestBytes int64 = 4 << 20
 	// A referrers listing is registry-controlled and each entry is a separate
 	// download; 100 is far past any real image's attachments.
 	DefaultMaxReferrers int = 100
@@ -67,6 +71,8 @@ type Limits struct {
 	MaxTotalBytes int64
 	MaxFileBytes  int64
 	MaxEntries    int
+	// MaxManifestBytes bounds one manifest or image config.
+	MaxManifestBytes int64
 }
 
 // withDefaults fills in any unset field. Zero and negative both mean "not
@@ -81,6 +87,9 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.MaxEntries <= 0 {
 		l.MaxEntries = DefaultMaxEntries
+	}
+	if l.MaxManifestBytes <= 0 {
+		l.MaxManifestBytes = DefaultMaxManifestBytes
 	}
 	return l
 }

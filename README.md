@@ -25,6 +25,7 @@ Options:
       --max-total-bytes  int    Max total bytes written per artifact (default: 1 GiB)
       --max-file-bytes   int    Max bytes written for one file (default: 512 MiB)
       --max-entries      int    Max entries in an archive (default: 100000)
+      --max-manifest-bytes int  Max bytes in one manifest or image config (default: 4 MiB)
       --max-referrers    int    Max referrers to download for one image (default: 100)
       --timeout          duration Give up when the whole run takes longer (default: 10m)
       --platform         string Platform to select from an image index, e.g. linux/arm64
@@ -96,7 +97,7 @@ For the crane fallback path the subject is the digest **as the registry served i
 
 ### Extraction limits
 
-The same limits bound the **download** phase as well as extraction: a blob whose declared size is over `--max-file-bytes`, or which would take the pull past `--max-total-bytes`, is rejected before a byte of it is fetched. Without that, a registry declaring a 500 GB layer fills the disk before any limit is consulted. `--max-referrers` caps how many attached artifacts one image may pull.
+The same limits bound the **download** phase as well as extraction: a blob whose declared size is over `--max-file-bytes`, or which would take the pull past `--max-total-bytes`, is rejected before a byte of it is fetched. Without that, a registry declaring a 500 GB layer fills the disk before any limit is consulted. `--max-referrers` caps how many attached artifacts one image may pull. Manifests and image configs are read into memory whole, so they have their own, much lower limit, `--max-manifest-bytes`. A run refused over a limit is not retried through the other registry client.
 
 A `.tar.gz` says nothing trustworthy about how far it expands, so when an artifact is extracted as a tarball the extraction is bounded by what is actually written to disk rather than by the sizes the archive declares. `--max-total-bytes` covers the whole artifact — a multi-layer artifact shares one budget across its layers rather than getting the limit per layer. The same three limits bound the plain-file copy path; only `umoci` (which does its own unpacking) is outside them. (These limits apply to the tar and file-copy paths; `umoci` does its own unpacking and is not covered by them.) Exceeding any limit fails the run with an error naming the flag involved, and setuid/setgid/sticky bits are stripped from every extracted file so an archive cannot plant a privileged binary. Raise a limit when an artifact is legitimately larger:
 

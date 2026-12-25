@@ -136,7 +136,7 @@ func downloadReferrer(ctx context.Context, repo content.Fetcher, desc ocispec.De
 	if err := desc.Digest.Validate(); err != nil {
 		return Referrer{}, fmt.Errorf("referrer has an invalid digest %q: %w", desc.Digest, err)
 	}
-	if err := budget.charge(desc); err != nil {
+	if err := budget.chargeMetadata(desc); err != nil {
 		return Referrer{}, fmt.Errorf("referrer %s: %w", desc.Digest, err)
 	}
 

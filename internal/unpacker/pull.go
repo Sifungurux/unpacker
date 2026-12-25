@@ -57,8 +57,10 @@ func Pull(ctx context.Context, cfg *Config) (string, error) {
 		log.Printf("resolved %s to %s", cfg.Image, orasDigest)
 		return orasDigest, nil
 	}
-	if ctx.Err() != nil {
-		return "", orasErr // out of time: a second attempt cannot succeed
+	// Out of time, a second attempt cannot succeed. Over a limit, it must not:
+	// crane reads a manifest of up to 100 MiB before unpacker sees its size.
+	if ctx.Err() != nil || errors.Is(orasErr, ErrLimit) {
+		return "", orasErr
 	}
 
 	log.Printf("oras failed (%v) — falling back to go-containerregistry", orasErr)
@@ -128,19 +130,24 @@ func newOrasRepository(cfg *Config) (*orasremote.Repository, error) {
 // is rejected here, and one that under-declares still fails VerifyReader's
 // size check while the bytes are in flight, which is where they actually stop.
 type downloadBudget struct {
-	maxFile   int64
-	remaining int64
+	maxFile     int64
+	maxManifest int64
+	remaining   int64
 }
 
 func newDownloadBudget(lim Limits) *downloadBudget {
 	lim = lim.withDefaults()
-	return &downloadBudget{maxFile: lim.MaxFileBytes, remaining: lim.MaxTotalBytes}
+	return &downloadBudget{maxFile: lim.MaxFileBytes, maxManifest: lim.MaxManifestBytes, remaining: lim.MaxTotalBytes}
 }
 
 // charge reserves desc.Size against the budget before a byte is fetched.
 func (b *downloadBudget) charge(desc ocispec.Descriptor) error {
 	if b == nil {
 		return nil
+	}
+	if desc.Size < 0 {
+		// Subtracting it below would widen the budget.
+		return fmt.Errorf("blob %s declares a negative size", desc.Digest)
 	}
 	if desc.Size > b.maxFile {
 		return limitErrorf("blob %s declares %d bytes, over the %d byte limit for a single file (--max-file-bytes)",
@@ -152,6 +159,16 @@ func (b *downloadBudget) charge(desc ocispec.Descriptor) error {
 	}
 	b.remaining -= desc.Size
 	return nil
+}
+
+// chargeMetadata is charge for a manifest or image config, which is held in
+// memory and so gets a much tighter bound of its own.
+func (b *downloadBudget) chargeMetadata(desc ocispec.Descriptor) error {
+	if b != nil && desc.Size > b.maxManifest {
+		return limitErrorf("manifest or config %s declares %d bytes, over the limit of %d (--max-manifest-bytes)",
+			desc.Digest, desc.Size, b.maxManifest)
+	}
+	return b.charge(desc)
 }
 
 // fetchBlobToFile writes the blob described by desc to destPath, hashing it in
@@ -303,6 +320,13 @@ func pullWithOras(ctx context.Context, cfg *Config, tmpDir string) (string, erro
 	if err != nil {
 		return "", fmt.Errorf("fetch manifest: %w", err)
 	}
+	// One budget for the whole pull: the total limit is shared across an
+	// artifact's layers, the same way it is during extraction.
+	budget := newDownloadBudget(cfg.Limits)
+	if err := budget.chargeMetadata(desc); err != nil {
+		manifestReader.Close()
+		return "", err
+	}
 	// content.ReadAll hashes the body as it reads and rejects it unless the
 	// bytes match desc.Digest and desc.Size. Without this the registry could
 	// serve any manifest it liked for the requested tag.
@@ -327,10 +351,6 @@ func pullWithOras(ctx context.Context, cfg *Config, tmpDir string) (string, erro
 	if err != nil {
 		return "", err
 	}
-
-	// One budget for the whole pull: the total limit is shared across an
-	// artifact's layers, the same way it is during extraction.
-	budget := newDownloadBudget(cfg.Limits)
 
 	// fetch each layer blob directly and write to tmpDir
 	if _, err := fetchLayers(ctx, repo, layers, tmpDir, budget); err != nil {
@@ -410,7 +430,13 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 		return "", fmt.Errorf("read manifest: %w", err)
 	}
 	budget := newDownloadBudget(cfg.Limits)
-	for _, desc := range append([]v1.Descriptor{manifest.Config}, manifest.Layers...) {
+	if err := budget.chargeMetadata(ocispec.Descriptor{
+		Digest: digest.Digest(manifest.Config.Digest.String()),
+		Size:   manifest.Config.Size,
+	}); err != nil {
+		return "", err
+	}
+	for _, desc := range manifest.Layers {
 		if err := budget.charge(ocispec.Descriptor{
 			Digest: digest.Digest(desc.Digest.String()),
 			Size:   desc.Size,
