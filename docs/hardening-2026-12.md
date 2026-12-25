@@ -54,3 +54,23 @@ case, falls back to the hex digest.
 `TestDownloadReferrer_MalformedDigestIsRefused` (one case panicked),
 `TestDownloadReferrer_LayersDoNotOverwriteEachOther`.
 **After.** All pass. Contract: 36 pass, the same 6 fail as on unmodified code.
+
+## F12: dependency pins · High, not Low · closed
+
+**What.** The review called the pins clean. They were not: `govulncheck` v1.11.0 reports 16 advisories
+that unpacker's code reaches at `c5a39d7`. The one that matters most is GO-2026-6865, a panic in
+the zstd decoder, because a hostile layer reaches it directly and a panic writes no `result.json`.
+Most of the rest are `net/http` issues in Go 1.26.6. oras-go 2.6.4 also stopped sending
+credentials to token realms on link-local and metadata addresses.
+
+**Rating.** Raised from Low. The backlog's argument was "currency, not exposure", and that was wrong.
+The set includes memory and CPU exhaustion that a registry can trigger.
+
+**Change.** Go 1.26.12 (`go.mod` and `Dockerfile`), oras-go 2.7.1, compress 1.21.0,
+go-containerregistry 0.22.1, docker/cli 29.10.2, grpc 1.83.2, x/net 0.64.0. Done ahead of F2
+because `govulncheck` is part of the gate.
+
+**Not bumped.** sigstore-go stays at 1.3.0: 1.4.0 and later need Go 1.27, and no advisory affects
+1.3.0. The 1.4.0 to 1.4.2 release notes list no fix to bare-key verification.
+
+**Before.** `govulncheck`: 16 vulnerabilities. **After.** None. Gate: no new failures.
