@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Integration smoke test for unpacker.
 #
-# Two suites. By default each is skipped (not failed) when its prerequisites are
+# Three suites. By default each is skipped (not failed) when its prerequisites are
 # missing; naming one with SUITES= makes its prerequisites mandatory instead.
 #
 #   Container suite  — needs docker or podman plus the unpacker:dev image.
@@ -9,6 +9,10 @@
 #   Media-type suite — needs go, flux, helm and umoci; no daemon. Pushes real
 #                      Flux and Helm artifacts to a local registry and checks
 #                      that Unpack() routes each media type the right way.
+#   Contract suite   — needs docker or podman, go, oras, umoci, cosign, jq, curl
+#                      and shasum. Checks what a pipeline relies on (digests,
+#                      exit codes, result.json, the verification gate, reuse of
+#                      an output directory) against a real registry:2.
 #
 # Usage:
 #   ./scripts/test-integration.sh
@@ -16,6 +20,7 @@
 #   REGISTRY_PORT=5200 ./scripts/test-integration.sh
 #   ENGINE=podman ./scripts/test-integration.sh
 #   SUITES=mediatype ./scripts/test-integration.sh   # and fail if it cannot run
+#   SUITES=contract ./scripts/test-integration.sh
 
 set -euo pipefail
 
@@ -23,7 +28,7 @@ IMAGE="${IMAGE:-unpacker:dev}"
 REGISTRY_PORT="${REGISTRY_PORT:-5111}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# all | container | mediatype. Naming one makes its prerequisites mandatory
+# all | container | mediatype | contract. Naming one makes its prerequisites mandatory
 # rather than a reason to skip — see the dispatcher at the bottom.
 SUITES="${SUITES:-all}"
 
@@ -44,6 +49,7 @@ skip() { echo "SKIP: $*"; echo ""; }
 # Resources cleaned up on exit; each is only set once actually created.
 REGISTRY_PID=""
 CTR_REGISTRY=""
+CTR_AUTH_REGISTRY=""
 CTR_NETWORK=""
 CTR_ARTIFACT_VOL=""
 WORKDIR=""
@@ -53,6 +59,7 @@ cleanup() {
     { kill "$REGISTRY_PID" && wait "$REGISTRY_PID"; } 2>/dev/null || true
   fi
   if [ -n "$ENGINE" ] && [ -n "$CTR_REGISTRY" ]; then "$ENGINE" rm -f "$CTR_REGISTRY" >/dev/null 2>&1 || true; fi
+  if [ -n "$ENGINE" ] && [ -n "$CTR_AUTH_REGISTRY" ]; then "$ENGINE" rm -f "$CTR_AUTH_REGISTRY" >/dev/null 2>&1 || true; fi
   if [ -n "$ENGINE" ] && [ -n "$CTR_NETWORK" ]; then "$ENGINE" network rm "$CTR_NETWORK" >/dev/null 2>&1 || true; fi
   if [ -n "$ENGINE" ] && [ -n "$CTR_ARTIFACT_VOL" ]; then "$ENGINE" volume rm "$CTR_ARTIFACT_VOL" >/dev/null 2>&1 || true; fi
   if [ -n "$WORKDIR" ]; then rm -rf "$WORKDIR"; fi
@@ -390,6 +397,233 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# Contract suite — what a pipeline may rely on, against a real registry:2
+#
+# Every check runs even after one fails, so a regression shows its whole
+# extent rather than the first symptom. Fixtures are built here and pushed
+# locally: nothing is pulled from a public registry except registry:2 itself.
+# ---------------------------------------------------------------------------
+
+CONTRACT_FAILED=0
+check() { # description, command...
+  local what="$1"; shift
+  if "$@" > /dev/null 2>&1; then
+    pass "$what"
+  else
+    echo "FAIL: $what" >&2
+    CONTRACT_FAILED=$((CONTRACT_FAILED + 1))
+  fi
+}
+
+# Runs unpacker against the open registry; leaves the exit status in $code.
+code=0
+run() { # output dir, args...
+  local out="$1"; shift
+  code=0
+  "$WORKDIR/unpacker" -k -o "$out" "$@" > "$WORKDIR/last.log" 2>&1 || code=$?
+}
+
+json() { jq -r "$2" "$1/result.json"; }
+content() { [ "$(cat "$1" 2>/dev/null)" = "$2" ]; }
+absent() { [ ! -e "$1" ]; }
+sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+size() { wc -c < "$1" | tr -d ' '; }
+
+publish_registry() { # name, extra engine args...
+  local name="$1"; shift
+  "$ENGINE" run -d --name "$name" -p 127.0.0.1::5000 "$@" "$REGISTRY_IMAGE" > /dev/null
+}
+
+registry_addr() { # container name; waits until it answers, with or without auth
+  local addr
+  addr="127.0.0.1:$("$ENGINE" port "$1" 5000/tcp | head -1 | sed 's/.*://')"
+  for _ in $(seq 1 60); do
+    if curl -s -o /dev/null --max-time 2 "http://$addr/v2/"; then echo "$addr"; return 0; fi
+    sleep 0.5
+  done
+  return 1
+}
+
+# A one-layer image for one architecture, with a real config: umoci checks it.
+push_image() { # registry/repo:tag, arch, file content
+  local ref="$1" arch="$2" d="$WORKDIR/img-$2"
+  mkdir -p "$d/root"
+  echo "$3" > "$d/root/arch.txt"
+  (cd "$d" && tar cf layer.tar -C root arch.txt && gzip -nc layer.tar > layer.tgz
+   printf '{"architecture":"%s","os":"linux","config":{},"rootfs":{"type":"layers","diff_ids":["sha256:%s"]}}' \
+     "$arch" "$(sha layer.tar)" > config.json
+   oras push "$ref" --plain-http --config config.json:application/vnd.oci.image.config.v1+json \
+     layer.tgz:application/vnd.oci.image.layer.v1.tar+gzip) > /dev/null
+}
+
+contract_suite() {
+  WORKDIR=$(mktemp -d)
+  (cd "$REPO_ROOT" && go build -o "$WORKDIR/unpacker" ./cmd/unpacker)
+
+  CTR_REGISTRY="unpacker-contract-$$"
+  CTR_AUTH_REGISTRY="unpacker-contract-auth-$$"
+  # user/right, as `htpasswd -nbB user right` prints it: a throwaway login, so
+  # that a wrong password earns a real 401
+  # shellcheck disable=SC2016 # a literal bcrypt hash, not a variable
+  echo 'user:$2y$05$5mijjQsoPD8inY9EtA0vMOcgiTgfgGgFpjfCr0nWcFJzwn3r8zI0O' > "$WORKDIR/htpasswd"
+  publish_registry "$CTR_REGISTRY"
+  "$ENGINE" create --name "$CTR_AUTH_REGISTRY" -p 127.0.0.1::5000 \
+    -e REGISTRY_AUTH=htpasswd -e REGISTRY_AUTH_HTPASSWD_REALM=test \
+    -e REGISTRY_AUTH_HTPASSWD_PATH=/htpasswd "$REGISTRY_IMAGE" > /dev/null
+  "$ENGINE" cp "$WORKDIR/htpasswd" "$CTR_AUTH_REGISTRY:/htpasswd"
+  "$ENGINE" start "$CTR_AUTH_REGISTRY" > /dev/null
+
+  local reg auth
+  reg=$(registry_addr "$CTR_REGISTRY") || fail "contract registry did not come up"
+  auth=$(registry_addr "$CTR_AUTH_REGISTRY") || fail "authenticated contract registry did not come up"
+
+  local w="$WORKDIR" out digest
+  mkdir -p "$w/l1" "$w/l2"
+  echo one > "$w/l1/first.txt"; echo old > "$w/l1/shared.txt"
+  echo two > "$w/l2/second.txt"; echo new > "$w/l2/shared.txt"
+  tar czf "$w/layer1.tgz" -C "$w/l1" first.txt shared.txt
+  tar czf "$w/layer2.tgz" -C "$w/l2" second.txt shared.txt
+  echo plain > "$w/plain.txt"
+  echo '{"spdxVersion":"SPDX-2.3"}' > "$w/sbom.json"
+
+  (cd "$w"
+   oras push "$reg/c/one:v1" --plain-http "layer1.tgz:$FLUX_MEDIATYPE"
+   oras push "$reg/c/two:v1" --plain-http "layer1.tgz:$FLUX_MEDIATYPE" "layer2.tgz:$FLUX_MEDIATYPE"
+   oras push "$reg/c/plain:v1" --plain-http plain.txt:text/plain
+   oras push "$reg/c/signed:v1" --plain-http "layer1.tgz:$FLUX_MEDIATYPE"
+   oras push "$reg/c/sbom:v1" --plain-http "layer1.tgz:$FLUX_MEDIATYPE"
+   oras attach "$reg/c/sbom:v1" --plain-http --artifact-type application/spdx+json sbom.json) > /dev/null
+
+  echo "==> 1. Plain OCI artifact, oras path"
+  out="$w/o1"; run "$out" -p "$reg/c/one:v1"
+  digest=$(oras manifest fetch --plain-http --descriptor "$reg/c/one:v1" | jq -r .digest)
+  check "1: exit 0" [ "$code" -eq 0 ]
+  check "1: payload extracted" content "$out/image/first.txt" one
+  check "1: result.json records the registry's digest" [ "$(json "$out" .digest)" = "$digest" ]
+
+  echo "==> 2. Docker image, crane path"
+  push_image "$reg/c/idx:amd64" amd64 amd64
+  local img="$w/img-amd64"
+  jq -nc --arg c "sha256:$(sha "$img/config.json")" --argjson cs "$(size "$img/config.json")" \
+         --arg l "sha256:$(sha "$img/layer.tgz")" --argjson ls "$(size "$img/layer.tgz")" \
+    '{schemaVersion:2, mediaType:"application/vnd.docker.distribution.manifest.v2+json",
+      config:{mediaType:"application/vnd.docker.container.image.v1+json", digest:$c, size:$cs},
+      layers:[{mediaType:"application/vnd.docker.image.rootfs.diff.tar.gzip", digest:$l, size:$ls}]}' \
+    > "$w/docker.json"
+  oras manifest push --plain-http --media-type application/vnd.docker.distribution.manifest.v2+json \
+    "$reg/c/idx:docker" "$w/docker.json" > /dev/null
+  out="$w/o2"; run "$out" -p "$reg/c/idx:docker"
+  check "2: exit 0" [ "$code" -eq 0 ]
+  check "2: rootfs unpacked" content "$out/image/arch.txt" amd64
+  check "2: digest is the served one, not the relabelled one" \
+    [ "$(json "$out" .digest)" = "sha256:$(sha "$w/docker.json")" ]
+
+  echo "==> 3. Multi-arch index with --platform"
+  push_image "$reg/c/idx:arm64" arm64 arm64
+  oras manifest index create "$reg/c/idx:multi" amd64 arm64 --plain-http > /dev/null
+  out="$w/o3a"; run "$out" -p --platform linux/amd64 "$reg/c/idx:multi"
+  check "3: linux/amd64 content" content "$out/image/arch.txt" amd64
+  out="$w/o3b"; run "$out" -p --platform linux/arm64 "$reg/c/idx:multi"
+  check "3: linux/arm64 content" content "$out/image/arch.txt" arm64
+
+  echo "==> 4. Multi-layer artifact"
+  out="$w/o4"; run "$out" -p "$reg/c/two:v1"
+  check "4: first layer extracted" content "$out/image/first.txt" one
+  check "4: second layer extracted" content "$out/image/second.txt" two
+  check "4: later layer wins" content "$out/image/shared.txt" new
+
+  # Key-based, not keyless: keyless needs an OIDC identity and a live Fulcio.
+  # The keyless policy is covered by the unit tests; what is pinned here is the
+  # gate, with a signature made by the real cosign binary.
+  echo "==> 5. Verification gates the unpack"
+  (cd "$w"
+   export COSIGN_PASSWORD="" COSIGN_EXPERIMENTAL=1
+   cosign generate-key-pair --output-key-prefix good
+   cosign generate-key-pair --output-key-prefix other
+   digest=$(oras manifest fetch --plain-http --descriptor "$reg/c/signed:v1" | jq -r .digest)
+   cosign sign --yes --key good.key --use-signing-config=false --tlog-upload=false \
+     --registry-referrers-mode oci-1-1 --allow-http-registry "$reg/c/signed@$digest") > "$w/cosign.log" 2>&1 \
+    || { cat "$w/cosign.log" >&2; fail "cosign could not sign the contract fixture"; }
+  out="$w/o5a"; run "$out" -p --verify-cosign-key "$w/good.pub" "$reg/c/signed:v1"
+  check "5: signed artifact exits 0" [ "$code" -eq 0 ]
+  check "5: verification recorded" [ "$(json "$out" .verification.verified)" = true ]
+  check "5: signed artifact unpacked" content "$out/image/first.txt" one
+  out="$w/o5b"; run "$out" -p --verify-cosign-key "$w/other.pub" "$reg/c/signed:v1"
+  check "5: wrong key exits 4" [ "$code" -eq 4 ]
+  check "5: wrong key publishes no image/" absent "$out/image"
+  out="$w/o5c"; run "$out" -p --verify-cosign-key "$w/good.pub" "$reg/c/one:v1"
+  check "5: unsigned exits 4" [ "$code" -eq 4 ]
+  check "5: unsigned publishes no image/" absent "$out/image"
+
+  echo "==> 6. Referrers"
+  out="$w/o6a"; run "$out" -p --with-referrers "$reg/c/sbom:v1"
+  digest=$(oras manifest fetch --plain-http --descriptor "$reg/c/sbom:v1" | jq -r .digest)
+  local refdir="$out/$(json "$out" '.referrers[0].path')"
+  check "6: SBOM downloaded" cmp "$w/sbom.json" "$refdir/sbom.json"
+  check "6: referrer names the resolved digest as subject" \
+    [ "$(jq -r .subject.digest "$refdir/manifest.json")" = "$digest" ]
+  # registry:2 has no referrers API, so this is that case for real
+  out="$w/o6b"; run "$out" -p --with-referrers "$reg/c/one:v1"
+  check "6: no referrers API is exit 0" [ "$code" -eq 0 ]
+  check "6: asked and found none is an empty list" [ "$(json "$out" '.referrers | length')" = 0 ]
+
+  echo "==> 7. Limits"
+  # A repository nothing else reads, so any blob GET in the log is this run's.
+  (cd "$w" && oras push "$reg/c/limit:v1" --plain-http "layer1.tgz:$FLUX_MEDIATYPE") > /dev/null
+  out="$w/o7"; run "$out" -p --max-file-bytes 10 "$reg/c/limit:v1"
+  check "7: oversized blob exits 5" [ "$code" -eq 5 ]
+  "$ENGINE" logs "$CTR_REGISTRY" > "$w/registry.log" 2>&1
+  check "7: the manifest request is in the registry log" grep -q '"GET /v2/c/limit/manifests' "$w/registry.log"
+  check "7: refused before the blob was requested" \
+    [ "$(grep -c '"GET /v2/c/limit/blobs' "$w/registry.log")" -eq 0 ]
+
+  echo "==> 8. Failure reporting"
+  out="$w/o8a"; run "$out" -p "$reg/c/none:v1"
+  check "8: not found exits 2" [ "$code" -eq 2 ]
+  check "8: not found records stage pull" [ "$(json "$out" .error.stage)" = pull ]
+  out="$w/o8b"
+  UNPACKER_USERNAME=user UNPACKER_PASSWORD=wrong run "$out" --insecure-allow-credentials "$auth/c/one:v1"
+  check "8: bad credentials exit 3" [ "$code" -eq 3 ]
+  check "8: bad credentials record stage pull" [ "$(json "$out" .error.stage)" = pull ]
+  # Same registry, right password, nothing there: proves the 3 above was the
+  # credential rather than the registry refusing everyone.
+  UNPACKER_USERNAME=user UNPACKER_PASSWORD=right run "$w/o8c" --insecure-allow-credentials "$auth/c/one:v1"
+  check "8: good credentials get past auth" [ "$code" -eq 2 ]
+  (cd "$w" && oras attach "$reg/c/sbom:v1" --plain-http --artifact-type application/spdx+json plain.txt) > /dev/null
+  out="$w/o8d"; run "$out" -p --with-referrers --max-referrers 1 "$reg/c/sbom:v1"
+  check "8: referrer failure exits 5" [ "$code" -eq 5 ]
+  check "8: referrer failure records its stage" [ "$(json "$out" .error.stage)" = referrers ]
+  check "8: verify failure records its stage" [ "$(json "$w/o5b" .error.stage)" = verify ]
+  out="$w/o8e"; run "$out" -p --mediatype helm "$reg/c/one:v1"
+  check "8: unpack failure records its stage" [ "$(json "$out" .error.stage)" = unpack ]
+  # No --public, no credentials: the run ends before any stage above starts.
+  out="$w/o8f"
+  env -u USERNAME -u PASSWORD -u UNPACKER_USERNAME -u UNPACKER_PASSWORD \
+    "$w/unpacker" -k -o "$out" "$reg/c/one:v1" > /dev/null 2>&1 || true
+  check "8: a run refused before the pull still records a stage" \
+    [ "$(json "$out" '.error.stage // empty')" != "" ]
+
+  echo "==> 9. Output-directory reuse"
+  out="$w/o9"; run "$out" -p --with-referrers "$reg/c/sbom:v1"
+  check "9: first run populated referrers/" [ -d "$out/referrers" ]
+  run "$out" -p "$reg/c/plain:v1"
+  check "9: second run exits 0" [ "$code" -eq 0 ]
+  check "9: image/ holds only the second artifact" [ "$(ls "$out/image" 2>/dev/null)" = plain.txt ]
+  check "9: referrers/ holds nothing from the first" absent "$out/referrers"
+  check "9: result.json describes the second" [ "$(json "$out" .image)" = "$reg/c/plain:v1" ]
+  # A crane run leaves an OCI layout, which must not decide the next routing.
+  out="$w/o9b"; run "$out" -p "$reg/c/idx:docker"; run "$out" -p "$reg/c/plain:v1"
+  check "9: a previous image does not change routing" content "$out/image/plain.txt" plain
+  # A refused artifact beside the previous run's image/ reads as accepted.
+  out="$w/o9c"; run "$out" -p "$reg/c/one:v1"
+  run "$out" -p --verify-cosign-key "$w/other.pub" "$reg/c/signed:v1"
+  check "9: a refused run leaves no image/ from the run before" absent "$out/image"
+
+  echo ""
+  [ "$CONTRACT_FAILED" -eq 0 ] || fail "contract suite — $CONTRACT_FAILED check(s) failed"
+}
+
+# ---------------------------------------------------------------------------
 
 # Pick a container engine: whatever ENGINE names, else the first one whose
 # daemon actually answers. Having the docker CLI installed proves nothing —
@@ -416,8 +650,8 @@ want() { [ "$SUITES" = "all" ] || [ "$SUITES" = "$1" ]; }
 required() { [ "$SUITES" != "all" ]; }
 
 case "$SUITES" in
-  all|container|mediatype) ;;
-  *) fail "SUITES must be one of: all, container, mediatype (got '$SUITES')" ;;
+  all|container|mediatype|contract) ;;
+  *) fail "SUITES must be one of: all, container, mediatype, contract (got '$SUITES')" ;;
 esac
 
 if want container; then
@@ -443,6 +677,21 @@ if want mediatype; then
     fail "Media-type suite — missing:$missing, and SUITES=$SUITES requires it"
   else
     skip "Media-type suite — missing:$missing"
+  fi
+fi
+
+if want contract; then
+  missing=$(missing_tools go oras umoci cosign jq curl shasum)
+  if [ -z "$missing" ] && pick_engine; then
+    # The suites share the cleanup variables, so finish with the last one first.
+    cleanup
+    REGISTRY_PID="" CTR_REGISTRY="" CTR_NETWORK="" CTR_ARTIFACT_VOL="" WORKDIR=""
+    contract_suite
+    ran_any=1
+  elif required; then
+    fail "Contract suite — missing:${missing:- a usable container engine}, and SUITES=$SUITES requires it"
+  else
+    skip "Contract suite — missing:${missing:- a usable container engine}"
   fi
 fi
 

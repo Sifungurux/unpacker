@@ -249,7 +249,7 @@ docker build -t unpacker:dev .   # or: podman build -t unpacker:dev .
 
 The image cross-compiles the binary and selects the matching `umoci` release for `TARGETARCH`, so `--platform linux/amd64` and `--platform linux/arm64` both produce a working image. Adding an architecture means adding its pinned umoci hash to the Dockerfile — the build fails loudly rather than installing the wrong binary.
 
-The script runs two suites. Each is **skipped, not failed**, when its prerequisites are missing, so it is useful on a machine with no container engine at all.
+The script runs three suites. Each is **skipped, not failed**, when its prerequisites are missing, so it is useful on a machine with no container engine at all.
 
 **Container suite** — needs docker or podman (whichever daemon actually answers; override with `ENGINE=podman`) and the `unpacker:dev` image. Exercises the published container end to end:
 
@@ -270,12 +270,15 @@ These spin up a `registry:2` container and push with the oras CLI container (`gh
 | Helm chart (`helm push`) | `application/vnd.cncf.helm.chart.content.v1.tar+gzip` → tar extraction, `Chart.yaml` verified |
 | Media type outside `--mediatype` | the same Flux artifact pulled with only `helm` allowed must fall through to umoci and be **refused**, leaving no `image/` — proves the allowlist gates rather than passes everything |
 
-Everything is cleaned up on exit. Both suites are configurable:
+**Contract suite** — needs docker or podman, plus `go`, `oras`, `umoci`, `cosign`, `jq`, `curl` and `shasum`. Builds `unpacker` from source and checks what a pipeline relies on against a real `registry:2`: the recorded digest, `--platform`, layer order, the verification gate (with a signature made by the real `cosign`), referrers, limits, exit codes, `result.json` on failure, and reuse of one output directory. Every check runs even after one fails.
+
+Everything is cleaned up on exit. The suites are configurable:
 
 ```bash
 IMAGE=unpacker:latest ./scripts/test-integration.sh   # container suite image
 ENGINE=podman ./scripts/test-integration.sh           # force a container engine
 REGISTRY_PORT=5200 ./scripts/test-integration.sh      # media-type suite registry port
+SUITES=contract ./scripts/test-integration.sh         # one suite, and fail if it cannot run
 ```
 
 ## Dependencies
