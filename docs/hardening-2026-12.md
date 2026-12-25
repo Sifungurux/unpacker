@@ -90,3 +90,22 @@ SIGTERM exited 143 with no `result.json`.
 `TestUnpack_StopsWhenCancelled` (tar, umoci, copy) and `TestVerify_StopsWhenCancelled` pass. These
 tests need the new flag and signatures, so on the parent they fail to build or to parse the flag. The
 hang above is the real "before".
+
+## F3: a previous run leaks into this one · Medium · closed
+
+**What.** As the review says: leftovers in `tmp/` were copied into `image/`, or sent a plain artifact
+to umoci, which failed the run. `manifest.json` was stale after a failed pull too.
+
+**Change.** `Pull` clears `tmp/`, `referrers/` and `manifest.json` on entry. The driver put the
+`referrers/` half in `FetchReferrers`, but a run without `--with-referrers` never calls that and would
+have kept the previous run's attachments. Blobs are created with `O_EXCL`, so names the file system
+treats as equal but `parseLayers` does not (Unicode normalisation on APFS) fail the pull rather than
+overwrite. A blob listed twice is fetched once.
+
+**Before.** Failed: `TestPull_StartsFromACleanOutputDir` (3 cases),
+`TestPull_SecondRunDropsEarlierReferrers`, `TestFetchBlobToFile_RefusesToOverwrite`.
+`TestPull_RepeatedLayerIsFetchedOnce` passed before; it guards the new `O_EXCL`.
+**After.** All pass. Contract: assertion 9 is green except the refused-run check (F16).
+
+**Watch.** The default `--output-dir` is `.`, and these names are now cleared on every pull rather
+than only on the crane path. The README says so.

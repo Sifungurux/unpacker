@@ -71,8 +71,20 @@ func FetchReferrers(ctx context.Context, cfg *Config, subjectDigest string) (*Re
 	}
 
 	var descs []ocispec.Descriptor
+	seen := map[digest.Digest]bool{} // pages may overlap; one directory per digest
 	err = repo.Referrers(ctx, ocispec.Descriptor{Digest: subject}, "", func(refs []ocispec.Descriptor) error {
-		descs = append(descs, refs...)
+		for _, d := range refs {
+			if !seen[d.Digest] {
+				seen[d.Digest] = true
+				descs = append(descs, d)
+			}
+		}
+		// Checked per page: a registry that never stops paging would
+		// otherwise never reach the check.
+		if max := cfg.maxReferrers(); len(descs) > max {
+			return limitErrorf("registry listed %d referrers for %s, over the limit of %d (--max-referrers)",
+				len(descs), subjectDigest, max)
+		}
 		return nil
 	})
 	switch {
@@ -84,11 +96,6 @@ func FetchReferrers(ctx context.Context, cfg *Config, subjectDigest string) (*Re
 	case len(descs) == 0:
 		log.Printf("no referrers found for %s (the registry may not implement the referrers API)", subjectDigest)
 		return result, WriteResult(cfg, result)
-	}
-
-	if max := cfg.maxReferrers(); len(descs) > max {
-		return nil, limitErrorf("registry listed %d referrers for %s, over the limit of %d (--max-referrers)",
-			len(descs), subjectDigest, max)
 	}
 
 	// Shared with the pull phase in spirit but not in state: referrers are a
@@ -204,12 +211,11 @@ func downloadReferrer(ctx context.Context, repo content.Fetcher, desc ocispec.De
 	if err != nil {
 		return Referrer{}, fmt.Errorf("referrer %s: %w", desc.Digest, err)
 	}
-	for _, l := range layers {
-		if err := fetchBlobToFile(ctx, repo, l.Descriptor, filepath.Join(dir, l.file), budget); err != nil {
-			return Referrer{}, fmt.Errorf("referrer %s: %w", desc.Digest, err)
-		}
-		ref.Files = append(ref.Files, l.file)
+	names, err := fetchLayers(ctx, repo, layers, dir, budget)
+	if err != nil {
+		return Referrer{}, fmt.Errorf("referrer %s: %w", desc.Digest, err)
 	}
+	ref.Files = append(ref.Files, names...)
 	return ref, nil
 }
 

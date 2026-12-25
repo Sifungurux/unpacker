@@ -37,6 +37,16 @@ import (
 // written to the OCI layout, which no registry knows about.
 func Pull(ctx context.Context, cfg *Config) (string, error) {
 	tmpDir := filepath.Join(cfg.OutputDir, "tmp")
+	// Whatever a previous run left would be filed under this run's digest:
+	// the copy path takes every file in tmp/, and routing looks at what is
+	// there. Cleared on the way in, not on the way out, so a failed run can
+	// still be inspected. referrers/ goes here rather than in FetchReferrers
+	// because a run that does not ask for referrers never gets that far.
+	for _, stale := range []string{"tmp", "referrers", "manifest.json"} {
+		if err := os.RemoveAll(filepath.Join(cfg.OutputDir, stale)); err != nil {
+			return "", fmt.Errorf("clear previous %s: %w", stale, err)
+		}
+	}
 	if err := os.MkdirAll(tmpDir, 0755); err != nil {
 		return "", fmt.Errorf("create tmp dir: %w", err)
 	}
@@ -157,7 +167,8 @@ func fetchBlobToFile(ctx context.Context, fetcher content.Fetcher, desc ocispec.
 		return fmt.Errorf("fetch blob %s: %w", desc.Digest, err)
 	}
 
-	f, err := os.Create(destPath)
+	// O_EXCL: never follow or replace something already at that name.
+	f, err := os.OpenFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 	if err != nil {
 		rc.Close()
 		return fmt.Errorf("create blob file: %w", err)
@@ -185,6 +196,24 @@ func fetchBlobToFile(ctx context.Context, fetcher content.Fetcher, desc ocispec.
 			filepath.Base(destPath), desc.Digest, copyErr)
 	}
 	return nil
+}
+
+// fetchLayers downloads layers into dir and returns the names written. A
+// manifest may list the same blob twice; it is fetched once.
+func fetchLayers(ctx context.Context, fetcher content.Fetcher, layers []layer, dir string, budget *downloadBudget) ([]string, error) {
+	var names []string
+	seen := map[string]bool{}
+	for _, l := range layers {
+		if seen[l.file] {
+			continue
+		}
+		seen[l.file] = true
+		if err := fetchBlobToFile(ctx, fetcher, l.Descriptor, filepath.Join(dir, l.file), budget); err != nil {
+			return nil, err
+		}
+		names = append(names, l.file)
+	}
+	return names, nil
 }
 
 // errUseCraneFallback marks the expected "this isn't an OCI artifact" exit from
@@ -304,10 +333,8 @@ func pullWithOras(ctx context.Context, cfg *Config, tmpDir string) (string, erro
 	budget := newDownloadBudget(cfg.Limits)
 
 	// fetch each layer blob directly and write to tmpDir
-	for _, l := range layers {
-		if err := fetchBlobToFile(ctx, repo, l.Descriptor, filepath.Join(tmpDir, l.file), budget); err != nil {
-			return "", err
-		}
+	if _, err := fetchLayers(ctx, repo, layers, tmpDir, budget); err != nil {
+		return "", err
 	}
 
 	// desc is the manifest descriptor: the digest referrers attach to

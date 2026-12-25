@@ -156,8 +156,15 @@ After a successful pull and unpack:
 <output-dir>/
 ├── tmp/          Raw pulled content (blobs or OCI layout)
 ├── image/        Unpacked artifact contents
-└── manifest.json Registry manifest for the pulled image
+├── referrers/    Attached artifacts, with --with-referrers or a --verify-* flag
+├── manifest.json Registry manifest for the pulled image
+└── result.json   What was resolved, and why the run failed if it did
 ```
+
+unpacker owns these names. `tmp/`, `referrers/` and `manifest.json` are cleared
+when a pull starts and `image/` is replaced when it succeeds, so one output
+directory per repository can be reused safely. Do not point `--output-dir` at a
+directory where those names hold something else.
 
 ## Auth
 
