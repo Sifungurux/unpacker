@@ -546,7 +546,7 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve image digest: %w", err)
 	}
-	img = ociImage{img, &sync.Mutex{}}
+	img = ociImage{img, ctx, &sync.Mutex{}}
 
 	// crane.Pull is lazy — it has the manifest and none of the blobs, so the
 	// declared sizes are known here and the bytes are not yet on disk.
@@ -641,36 +641,50 @@ func checkPlatform(img v1.Image, platform string) error {
 // blob content is rewritten.
 type ociImage struct {
 	v1.Image
+	ctx     context.Context
 	parsing *sync.Mutex
 }
 
-// Layers has the layers take turns where go-containerregistry parses the whole
-// manifest again for each. They are written all at once, and a registry can make
-// a manifest that takes a hundred times its size in memory.
+// Layers replaces go-containerregistry's, whose layers each parse the whole
+// manifest again, several times and all at once. A registry can make one that
+// takes a hundred times its size in memory. Here the manifest is parsed once for
+// all, and then only to start each download, one at a time and not after ctx is
+// done.
 func (o ociImage) Layers() ([]v1.Layer, error) {
-	layers, err := o.Image.Layers()
-	for i := range layers {
-		layers[i] = politeLayer{layers[i], o.parsing}
+	m, err := o.Manifest()
+	if err != nil {
+		return nil, err
 	}
-	return layers, err
+	layers := make([]v1.Layer, len(m.Layers))
+	for i, desc := range m.Layers {
+		if layers[i], err = partial.CompressedToLayer(ociLayer{o, desc}); err != nil {
+			return nil, err
+		}
+	}
+	return layers, nil
 }
 
-type politeLayer struct {
-	v1.Layer
-	parsing *sync.Mutex
+type ociLayer struct {
+	image ociImage
+	desc  v1.Descriptor
 }
 
-func (l politeLayer) Size() (int64, error) {
-	l.parsing.Lock()
-	defer l.parsing.Unlock()
-	return l.Layer.Size()
-}
+func (l ociLayer) Digest() (v1.Hash, error)            { return l.desc.Digest, nil }
+func (l ociLayer) Size() (int64, error)                { return l.desc.Size, nil }
+func (l ociLayer) MediaType() (types.MediaType, error) { return l.desc.MediaType, nil }
 
 // Compressed only starts the download in turn. Reading it is not held up.
-func (l politeLayer) Compressed() (io.ReadCloser, error) {
-	l.parsing.Lock()
-	defer l.parsing.Unlock()
-	return l.Layer.Compressed()
+func (l ociLayer) Compressed() (io.ReadCloser, error) {
+	l.image.parsing.Lock()
+	defer l.image.parsing.Unlock()
+	if err := l.image.ctx.Err(); err != nil {
+		return nil, err
+	}
+	served, err := l.image.Image.LayerByDigest(l.desc.Digest)
+	if err != nil {
+		return nil, err
+	}
+	return served.Compressed()
 }
 
 func (o ociImage) MediaType() (types.MediaType, error) {

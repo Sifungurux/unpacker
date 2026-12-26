@@ -381,3 +381,24 @@ func TestCLI_AttributeNamesCountTowardsTheImageLimit(t *testing.T) {
 	assertNoImage(t, out, err)
 	assertLimit(t, err)
 }
+
+// Parsing does not look at a context, so something has to between the layers.
+func TestCLI_TimeoutStopsParsingForEveryLayer(t *testing.T) {
+	r := newLyingRegistry(t)
+	layer := plainTar(t, &tar.Header{Name: "f", Mode: 0644})
+	var blobs [][]byte
+	for range 400 {
+		blobs = append(blobs, layer)
+	}
+	r.imageOf(ocispec.MediaTypeImageLayer, blobs, blobs)
+	m := r.content["manifests/v1"]
+	m.body = append([]byte(`{"layers":[`+strings.Repeat("{},", 700_000)+`{}],`), m.body[1:]...)
+	r.content["manifests/v1"] = m
+	out := t.TempDir()
+	start := time.Now()
+	err := runCLI("-p", "--timeout", "2s", "-o", out, r.addr+"/a:v1")
+	if took := time.Since(start); took > 6*time.Second {
+		t.Errorf("took %v with --timeout 2s", took.Round(time.Millisecond))
+	}
+	assertNoImage(t, out, err)
+}

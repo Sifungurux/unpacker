@@ -655,6 +655,13 @@ Test: `TestCLI_LayersDoNotEachHoldTheManifest`, which measures memory. It replac
 `TestCLI_ManifestSizeTimesLayersIsBounded`, whose cases it keeps: that one asserted the refusal, and
 those images are now unpacked.
 
+## F54: `--timeout` did not stop parsing for every layer · Medium · closed (made worse by F53)
+
+Also from the automated review. 400 layers with a 2 MiB manifest ran for 55 s under `--timeout 2s`: nothing
+looked at the context between layers, and listing the layers parsed the manifest once for each as well.
+It is now parsed once for all, and the context is checked before each download starts.
+Test: `TestCLI_TimeoutStopsParsingForEveryLayer`.
+
 ## Low, left open
 
 - On a file system that ignores case, a directory that once held a link still counts as holding one after
@@ -664,7 +671,7 @@ those images are now unpacked.
 
 ## Where this ends
 
-Six scans were the limit, and none of them was clean, so the stop condition is not met. F47 to F53 have
+Six scans were the limit, and none of them was clean, so the stop condition is not met. F47 to F54 have
 their own tests and a green gate, but no independent reviewer has looked at the fixes. Most findings
 since scan 4 were in `measure.go`, which has to predict what umoci does. Limits inside umoci, or
 unpacking images without it, would remove the need to.
