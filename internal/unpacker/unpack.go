@@ -166,26 +166,54 @@ func parseLayers(manifestBytes []byte, reserved ...string) ([]layer, error) {
 func Unpack(ctx context.Context, cfg *Config) error {
 	imageDir := filepath.Join(cfg.OutputDir, "image")
 	stagingDir := filepath.Join(cfg.OutputDir, ".image.staging")
+	previousDir := filepath.Join(cfg.OutputDir, ".image.previous")
 
-	// A previous crash could have left staging behind; umoci also refuses to
+	// A previous crash could have left either behind; umoci also refuses to
 	// unpack into a directory that already exists.
-	if err := os.RemoveAll(stagingDir); err != nil {
-		return fmt.Errorf("clear staging dir: %w", err)
+	for _, dir := range []string{stagingDir, previousDir} {
+		if err := RemoveTree(dir); err != nil {
+			return fmt.Errorf("clear %s: %w", filepath.Base(dir), err)
+		}
 	}
 
 	if err := unpackInto(ctx, cfg, stagingDir); err != nil {
-		os.RemoveAll(stagingDir) //nolint:errcheck // already returning an error
+		RemoveTree(stagingDir) //nolint:errcheck // already returning an error
 		return err
 	}
 
+	// The old tree is moved aside rather than deleted in place, so something
+	// polling image/ sees all of one tree or all of the other, never a tree
+	// being deleted. Between the two renames it sees none, for an instant.
 	// tmp/ is deliberately left in place either way, for debugging.
-	if err := os.RemoveAll(imageDir); err != nil {
-		return fmt.Errorf("replace previous image dir: %w", err)
+	if err := os.Rename(imageDir, previousDir); err != nil && !os.IsNotExist(err) {
+		RemoveTree(stagingDir) //nolint:errcheck // already returning an error
+		return fmt.Errorf("move previous image dir aside: %w", err)
 	}
 	if err := os.Rename(stagingDir, imageDir); err != nil {
+		os.Rename(previousDir, imageDir) //nolint:errcheck // best effort, already returning an error
+		RemoveTree(stagingDir)           //nolint:errcheck // same
 		return fmt.Errorf("publish image dir: %w", err)
 	}
+	if err := RemoveTree(previousDir); err != nil {
+		log.Printf("warning: could not remove the previous image, left in %s: %v", previousDir, err)
+	}
 	return nil
+}
+
+// RemoveTree is os.RemoveAll for a tree umoci may have written. Images contain
+// read-only directories, which cannot be emptied until they are made writable.
+func RemoveTree(dir string) error {
+	if err := os.RemoveAll(dir); err == nil {
+		return nil
+	}
+	// WalkDir does not follow links, so this stays inside dir.
+	filepath.WalkDir(dir, func(path string, d os.DirEntry, _ error) error { //nolint:errcheck // RemoveAll reports what is left
+		if d != nil && d.IsDir() {
+			os.Chmod(path, 0700) //nolint:errcheck // same
+		}
+		return nil
+	})
+	return os.RemoveAll(dir)
 }
 
 func unpackInto(ctx context.Context, cfg *Config, imageDir string) error {
@@ -545,8 +573,8 @@ func measureLayers(ctx context.Context, tmpDir string, layers []layer, lim Limit
 	return nil
 }
 
-// entryCost is what one tar entry is charged on top of its content: a file
-// system block, so that millions of empty files count for something too.
+// entryCost is what each file or directory is charged on top of its content: a
+// file system block, so that millions of empty ones count for something too.
 const entryCost = 4096
 
 // measureLayer takes what l expands to off remaining, and stops reading once
@@ -562,18 +590,33 @@ func measureLayer(ctx context.Context, tmpDir string, l layer, remaining *int64)
 	}
 	defer f.Close()
 
-	// Unrecognised bytes are read as a plain tar, as umoci would: an empty or
-	// pre-POSIX tar has no magic number and is still a valid layer.
-	br := bufio.NewReader(f)
-	stream, closeStream := io.Reader(br), func() {}
-	if _, kind := sniffCompression(br); kind != compressionUnknown {
-		if stream, closeStream, err = tarStream(br); err != nil {
-			return err
+	// Decoded by media type, which is how umoci chooses, and not by sniffing as
+	// the tar path does: bytes that are a small gzip to one reader and a large
+	// tar to the other would be measured as the first and unpacked as the second.
+	var stream io.Reader
+	switch {
+	case strings.HasSuffix(l.MediaType, ".tar"):
+		stream = f
+	case strings.HasSuffix(l.MediaType, ".tar+gzip"):
+		gz, err := gzip.NewReader(f)
+		if err != nil {
+			return fmt.Errorf("open gzip: %w", err)
 		}
+		defer gz.Close()
+		stream = gz
+	case strings.HasSuffix(l.MediaType, ".tar+zstd"):
+		zr, err := zstd.NewReader(f)
+		if err != nil {
+			return fmt.Errorf("open zstd: %w", err)
+		}
+		defer zr.Close()
+		stream = zr
+	default:
+		return fmt.Errorf("cannot unpack a layer of type %q", l.MediaType)
 	}
-	defer closeStream()
 
 	tr := tar.NewReader(ctxReader{ctx, stream})
+	var previous []string
 	for *remaining >= 0 {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -582,7 +625,19 @@ func measureLayer(ctx context.Context, tmpDir string, l layer, remaining *int64)
 		if err != nil {
 			return fmt.Errorf("read tar entry: %w", err)
 		}
-		*remaining -= entryCost
+		// A name creates its missing parents too, so each component not shared
+		// with the entry before is charged. Archives list siblings together,
+		// which keeps this close to the real count without remembering paths.
+		path := strings.Split(filepath.Clean("/" + hdr.Name)[1:], "/")
+		shared := 0
+		for shared < len(path)-1 && shared < len(previous) && path[shared] == previous[shared] {
+			shared++
+		}
+		previous = path
+		*remaining -= int64(len(path)-shared) * entryCost
+		for _, v := range hdr.PAXRecords {
+			*remaining -= int64(len(v))
+		}
 		n, err := io.Copy(io.Discard, io.LimitReader(tr, max(*remaining, 0)+1))
 		if err != nil {
 			return fmt.Errorf("read %s: %w", hdr.Name, err)

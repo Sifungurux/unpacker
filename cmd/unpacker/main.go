@@ -100,7 +100,7 @@ func rootCmd() *cobra.Command {
 					// An image/ from an earlier run does not belong to the
 					// digest this record names. Only once started: a mistyped
 					// flag should not cost anyone their output.
-					if err := os.RemoveAll(filepath.Join(outputDir, "image")); err != nil {
+					if err := unpacker.RemoveTree(filepath.Join(outputDir, "image")); err != nil {
 						cause = fmt.Errorf("%w (and removing the previous image/ failed: %v)", cause, err)
 					}
 				}

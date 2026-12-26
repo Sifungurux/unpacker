@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/crane"
@@ -17,6 +18,8 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"github.com/google/go-containerregistry/pkg/v1/types"
+	digest "github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 func tarOf(t *testing.T, headers int, body []byte) []byte {
@@ -88,6 +91,72 @@ func TestUnpack_ImageLayersAreMeasuredBeforeUmoci(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(cfg.OutputDir, "image")); !os.IsNotExist(err) {
 				t.Error("image/ was published over the limit")
+			}
+		})
+	}
+}
+
+// umoci picks the decompressor from the media type. Measuring by what the bytes
+// look like instead would let one file be two archives: a small gzip to us and
+// a large tar to umoci.
+func TestMeasureLayer_DecodesAsUmociWould(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	// A file name may start with the gzip magic number.
+	if err := tw.WriteHeader(&tar.Header{Name: "\x1f\x8bname", Mode: 0644, Size: 1 << 20, Format: tar.FormatGNU}); err != nil {
+		t.Fatal(err)
+	}
+	tw.Write(make([]byte, 1<<20)) //nolint:errcheck // in memory
+	tw.Close()
+
+	for mediaType, wantRead := range map[string]bool{
+		"application/vnd.oci.image.layer.v1.tar":      true,
+		"application/vnd.oci.image.layer.v1.tar+gzip": false,
+		"application/vnd.example.unknown":             false,
+	} {
+		t.Run(mediaType, func(t *testing.T) {
+			dir := t.TempDir()
+			l := layer{Descriptor: ocispec.Descriptor{MediaType: mediaType, Digest: digest.FromBytes(buf.Bytes())}, file: "x"}
+			if err := os.WriteFile(filepath.Join(dir, "x"), buf.Bytes(), 0644); err != nil {
+				t.Fatal(err)
+			}
+			remaining := int64(10 << 20)
+			err := measureLayer(context.Background(), dir, l, &remaining)
+			if (err == nil) != wantRead {
+				t.Fatalf("error = %v, want readable = %v", err, wantRead)
+			}
+			if used := 10<<20 - remaining; wantRead && used < 1<<20 {
+				t.Errorf("charged %d bytes for a 1 MiB file", used)
+			}
+		})
+	}
+}
+
+// Parent directories need no entries of their own, so one name can create
+// thousands; and extended attributes are stored content that is not a body.
+func TestMeasureLayer_ChargesPathsAndAttributes(t *testing.T) {
+	for name, hdr := range map[string]*tar.Header{
+		"deep path":  {Name: strings.Repeat("d/", 500) + "f", Mode: 0644},
+		"attributes": {Name: "f", Mode: 0644, PAXRecords: map[string]string{"SCHILY.xattr.user.x": strings.Repeat("x", 500*entryCost/2)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			tw := tar.NewWriter(&buf)
+			if err := tw.WriteHeader(hdr); err != nil {
+				t.Fatal(err)
+			}
+			tw.Close()
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "x"), buf.Bytes(), 0644); err != nil {
+				t.Fatal(err)
+			}
+			l := layer{Descriptor: ocispec.Descriptor{MediaType: ocispec.MediaTypeImageLayer, Digest: digest.FromBytes(buf.Bytes())}, file: "x"}
+			remaining := int64(1 << 30)
+			if err := measureLayer(context.Background(), dir, l, &remaining); err != nil {
+				t.Fatal(err)
+			}
+			if used := 1<<30 - remaining; used < 250*entryCost {
+				t.Errorf("charged only %d bytes", used)
 			}
 		})
 	}

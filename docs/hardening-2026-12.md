@@ -235,3 +235,23 @@ is `--max-image-bytes`, default 10 GiB, charging 4 KiB per entry plus content. O
 **After.** Pass. `TestUnpack_OrdinaryImageStillUnpacks` guards against refusing valid layers.
 
 **Cost.** Image layers are decompressed twice.
+
+**Follow-up.** From the automated commit review: measuring sniffed the compression while umoci goes by
+media type, so one file could be measured as a small gzip and unpacked as a large tar. Measuring now
+decodes by media type and refuses types it does not know. Implied parent directories and extended
+attributes are charged too. `TestMeasureLayer_DecodesAsUmociWould` and
+`TestMeasureLayer_ChargesPathsAndAttributes` failed before.
+
+## F11: `image/` was not replaced atomically · Medium, not Low · closed
+
+**What.** Beyond the window the review describes, `RemoveAll` cannot empty a read-only directory, and
+umoci reproduces those from real images. The next run into that output directory failed with the old
+tree half deleted. The same call would have broken the F16 clean-up, leaving a refused digest beside
+an old image.
+
+**Change.** The old tree is renamed aside, the new one renamed in, then the old one deleted.
+`RemoveTree` makes directories writable when it has to, without following links. An instant with no
+`image/` remains between the two renames; closing it needs a platform-specific exchange call.
+
+**Before.** `TestUnpack_ReplacesAnImageWithReadOnlyDirs`: permission denied. **After.** Passes, as does
+`TestRemoveTree_DoesNotFollowLinks`.
