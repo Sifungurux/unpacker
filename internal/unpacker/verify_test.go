@@ -99,15 +99,28 @@ func normaliseLogIDs(logs map[string]*root.TransparencyLog) map[string]*root.Tra
 // trusted_root.json, which is the path a private cluster takes.
 func verifierFor(t *testing.T, subject digest.Digest, trustedRoot, identity, issuer string) *signatureVerifier {
 	t.Helper()
-	sv, err := newSignatureVerifier(VerifyConfig{
+	trust, err := ResolveTrust(context.Background(), VerifyConfig{
 		CosignIdentity:   identity,
 		CosignOIDCIssuer: issuer,
 		TrustedRootPath:  trustedRoot,
-	}, subject)
+	})
+	if err != nil {
+		t.Fatalf("ResolveTrust: %v", err)
+	}
+	sv, err := newSignatureVerifier(trust, subject)
 	if err != nil {
 		t.Fatalf("newSignatureVerifier: %v", err)
 	}
 	return sv
+}
+
+// resolveAndVerify is the two halves of a verify run back to back.
+func resolveAndVerify(cfg *Config, resolvedDigest string, result *Result) (*Verification, error) {
+	trust, err := ResolveTrust(context.Background(), cfg.Verify)
+	if err != nil {
+		return cfg.Verify.Record(), err
+	}
+	return Verify(context.Background(), cfg, trust, resolvedDigest, result)
 }
 
 // The Rekor v1 path, where the log's inclusion promise supplies an integrated
@@ -121,8 +134,8 @@ func TestVerify_KeylessRekorV1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a correctly signed artifact should verify: %v", err)
 	}
-	if sv.trustSource != "trusted-root" {
-		t.Errorf("trustSource = %q, want trusted-root", sv.trustSource)
+	if sv.source != "trusted-root" {
+		t.Errorf("trustSource = %q, want trusted-root", sv.source)
 	}
 	if got := observedTimestamp(res, sv.timestampSource); got == "none-rekor-v2" {
 		t.Errorf("timestampSource = %q, want an observed timestamp on the v1 path", got)
@@ -304,7 +317,7 @@ func TestVerify_KeyBasedEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchReferrers: %v", err)
 	}
-	rec, err := Verify(cfg, subject.Digest.String(), result)
+	rec, err := resolveAndVerify(cfg, subject.Digest.String(), result)
 	if err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
@@ -339,7 +352,7 @@ func TestVerify_RejectsWrongKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchReferrers: %v", err)
 	}
-	rec, err := Verify(cfg, subject.Digest.String(), result)
+	rec, err := resolveAndVerify(cfg, subject.Digest.String(), result)
 	if err == nil {
 		t.Fatal("expected a signature by another key to be refused")
 	}
@@ -365,7 +378,7 @@ func TestVerify_UnsignedArtifactFails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchReferrers: %v", err)
 	}
-	if _, err := Verify(cfg, subject.Digest.String(), result); err == nil {
+	if _, err := resolveAndVerify(cfg, subject.Digest.String(), result); err == nil {
 		t.Fatal("expected an unsigned artifact to fail when verification is requested")
 	} else if !strings.Contains(err.Error(), "nothing to verify") {
 		t.Errorf("error = %q, want it to say there was nothing to verify", err)
@@ -481,7 +494,7 @@ func TestVerify_RealCosignV3Bundle(t *testing.T) {
 		Files:        []string{"manifest.json", "bundle.json"},
 	}}}
 
-	rec, err := Verify(cfg, realCosignSubject, result)
+	rec, err := resolveAndVerify(cfg, realCosignSubject, result)
 	if err != nil {
 		t.Fatalf("a real cosign v3 signature should verify: %v", err)
 	}
@@ -492,7 +505,7 @@ func TestVerify_RealCosignV3Bundle(t *testing.T) {
 	// And the binding has to be to *this* image, not merely to a well-formed
 	// bundle: the same signature must be refused under another digest.
 	other := digest.FromString("a different image entirely").String()
-	if _, err := Verify(cfg, other, result); err == nil {
+	if _, err := resolveAndVerify(cfg, other, result); err == nil {
 		t.Error("expected the signature to be refused against a different resolved digest")
 	}
 }

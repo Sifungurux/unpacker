@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
 )
 
 // Credentials holds authentication information for a registry.
@@ -12,6 +15,33 @@ type Credentials struct {
 	Password   string
 	ConfigPath string
 	Public     bool
+}
+
+// credentialsFor returns what would be sent to the registry in cfg.Image, or
+// nil for an anonymous pull. Both clients take their credentials from here, so
+// a rule about credentials holds for a --config file and for the environment
+// alike. Checking Username alone once let --config past both refusals.
+func (c *Config) credentialsFor() (*authn.AuthConfig, error) {
+	switch {
+	case c.Creds == nil:
+		return nil, nil
+	case c.Creds.Username != "":
+		return &authn.AuthConfig{Username: c.Creds.Username, Password: c.Creds.Password}, nil
+	case c.Creds.ConfigPath == "":
+		return nil, nil
+	}
+	ref, err := name.ParseReference(c.Image)
+	if err != nil {
+		return nil, fmt.Errorf("parse image reference: %w", err)
+	}
+	found, err := configFileKeychain{path: c.Creds.ConfigPath}.Resolve(ref.Context())
+	if err != nil {
+		return nil, err
+	}
+	if found == authn.Anonymous {
+		return nil, nil
+	}
+	return found.Authorization()
 }
 
 // Resolve determines registry credentials from flags and environment variables.

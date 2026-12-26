@@ -4,6 +4,10 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -18,7 +22,7 @@ func main() {
 	// Distinct codes let a pipeline branch on why a run failed without
 	// parsing stderr, which breaks the first time a message is reworded.
 	// Anything unclassified is still 1.
-	if err := rootCmd().Execute(); err != nil {
+	if err := rootCmd().ExecuteContext(context.Background()); err != nil {
 		os.Exit(unpacker.ExitCode(err))
 	}
 }
@@ -34,8 +38,10 @@ func rootCmd() *cobra.Command {
 	var maxTotalBytes int64
 	var maxFileBytes int64
 	var maxEntries int
+	var maxManifestBytes, maxImageBytes int64
 	var maxReferrers int
 	var platform string
+	var timeout time.Duration
 	var verifyIdentity, verifyIssuer, verifyKey string
 	var verifyTrustedRoot, verifyTUFMirror, verifyTUFRoot string
 
@@ -55,18 +61,6 @@ func rootCmd() *cobra.Command {
 				TUFMirror:        verifyTUFMirror,
 				TUFRootPath:      verifyTUFRoot,
 			}
-			// Before anything that touches the network: a contradictory flag
-			// set should say so, not fail later on credentials and leave the
-			// real mistake unmentioned.
-			if err := verifyCfg.Validate(); err != nil {
-				return err
-			}
-
-			creds, err := unpacker.Resolve(configPath, public)
-			if err != nil {
-				return fmt.Errorf("credentials: %w", err)
-			}
-
 			cfg := &unpacker.Config{
 				Image:                    image,
 				OutputDir:                outputDir,
@@ -76,24 +70,40 @@ func rootCmd() *cobra.Command {
 				WithReferrers:            withReferrers,
 				MaxReferrers:             maxReferrers,
 				Platform:                 platform,
-				Creds:                    creds,
 				Verify:                   verifyCfg,
 				Limits: unpacker.Limits{
-					MaxTotalBytes: maxTotalBytes,
-					MaxFileBytes:  maxFileBytes,
-					MaxEntries:    maxEntries,
+					MaxTotalBytes:    maxTotalBytes,
+					MaxFileBytes:     maxFileBytes,
+					MaxEntries:       maxEntries,
+					MaxManifestBytes: maxManifestBytes,
+					MaxImageBytes:    maxImageBytes,
 				},
 			}
 
-			ctx := context.Background()
-
-			result := &unpacker.Result{Image: image, Referrers: []unpacker.Referrer{}}
+			result := &unpacker.Result{Image: image, Referrers: []unpacker.Referrer{}, Verification: verifyCfg.Record()}
+			ctx := cmd.Context()
+			started := false
 
 			// result.json is written on every terminating path, failures
 			// included. A run that dies without writing it leaves the
 			// *previous* run's file in place, and a consumer reading the file
 			// rather than the exit code reads a failure as the last success.
 			fail := func(stage string, cause error) error {
+				if ctx.Err() != nil {
+					// Name what ended the run, not just what it interrupted:
+					// "context canceled" is the same text for a wedged
+					// registry and for an operator's Ctrl-C. %v, so the
+					// interrupted call cannot decide the exit code.
+					cause = fmt.Errorf("%w: %v", context.Cause(ctx), cause)
+				}
+				if started {
+					// An image/ from an earlier run does not belong to the
+					// digest this record names. Only once started: a mistyped
+					// flag should not cost anyone their output.
+					if err := unpacker.RemoveTree(filepath.Join(outputDir, "image")); err != nil {
+						cause = fmt.Errorf("%w (and removing the previous image/ failed: %v)", cause, err)
+					}
+				}
 				result.Error = &unpacker.ResultError{Stage: stage, Message: cause.Error()}
 				if writeErr := unpacker.WriteResult(cfg, result); writeErr != nil {
 					// Report the original failure; mention that the record of
@@ -103,6 +113,49 @@ func rootCmd() *cobra.Command {
 				}
 				return fmt.Errorf("%s: %w", stage, cause)
 			}
+
+			if timeout <= 0 {
+				return fail("config", fmt.Errorf("--timeout must be positive, got %s", timeout))
+			}
+			// Before anything that touches the network: a contradictory flag
+			// set should say so, not fail later on credentials and leave the
+			// real mistake unmentioned.
+			if err := verifyCfg.Validate(); err != nil {
+				return fail("config", err)
+			}
+			creds, err := unpacker.Resolve(configPath, public)
+			if err != nil {
+				return fail("config", fmt.Errorf("credentials: %w", err))
+			}
+			cfg.Creds = creds
+
+			sigCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+			defer stopSignals()
+			// Once one signal has been taken, a second gets the default action:
+			// an operator pressing Ctrl-C twice wants out, not a clean-up.
+			context.AfterFunc(sigCtx, stopSignals)
+			runCtx, cancel := context.WithTimeoutCause(sigCtx, timeout,
+				fmt.Errorf("%w after %s (--timeout)", unpacker.ErrTimeout, timeout))
+			defer cancel()
+			ctx = runCtx
+
+			// Trust material is loaded before the download it will judge: a
+			// mistyped key path should not cost 800 MB to find out about.
+			var trust *unpacker.Trust
+			if verifyCfg.Requested() {
+				if trust, err = unpacker.ResolveTrust(ctx, verifyCfg); err != nil {
+					return fail("verify", err)
+				}
+			}
+
+			// A run that is killed or panics writes nothing on its way out, so
+			// the record says "unfinished" until there is something better.
+			started = true
+			result.Error = &unpacker.ResultError{Stage: "incomplete", Message: "the run did not finish"}
+			if err := unpacker.WriteResult(cfg, result); err != nil {
+				return err
+			}
+			result.Error = nil
 
 			resolved, err := unpacker.Pull(ctx, cfg)
 			if err != nil {
@@ -116,32 +169,33 @@ func rootCmd() *cobra.Command {
 			// worth keeping next to the artifact it vouches for.
 			if withReferrers || verifyCfg.Requested() {
 				fetched, refErr := unpacker.FetchReferrers(ctx, cfg, resolved)
+				if fetched != nil {
+					result.Referrers = fetched.Referrers // on failure, what did land
+				}
 				if refErr != nil {
 					return fail("referrers", refErr)
 				}
-				result = fetched
-			} else if err := unpacker.WriteResult(cfg, result); err != nil {
-				return err
 			}
 
 			// Verification gates the unpack rather than following it: Unpack
 			// publishes image/ by renaming a staging directory, so a refused
 			// signature must be refused before that happens.
 			if verifyCfg.Requested() {
-				record, verifyErr := unpacker.Verify(cfg, resolved, result)
+				record, verifyErr := unpacker.Verify(ctx, cfg, trust, resolved, result)
 				result.Verification = record
 				if verifyErr != nil {
 					return fail("verify", verifyErr)
 				}
-				if writeErr := unpacker.WriteResult(cfg, result); writeErr != nil {
-					return writeErr
-				}
 			}
 
-			if err := unpacker.Unpack(cfg); err != nil {
+			if result.Omitted, err = unpacker.Unpack(ctx, cfg); err != nil {
 				return fail("unpack", err)
 			}
 
+			// Last, so that a record without an error always has its image/.
+			if err := unpacker.WriteResult(cfg, result); err != nil {
+				return fail("result", err)
+			}
 			return nil
 		},
 	}
@@ -161,8 +215,14 @@ func rootCmd() *cobra.Command {
 		"Maximum bytes written for a single file in an archive")
 	cmd.Flags().IntVar(&maxEntries, "max-entries", unpacker.DefaultMaxEntries,
 		"Maximum number of entries in an archive")
+	cmd.Flags().Int64Var(&maxImageBytes, "max-image-bytes", unpacker.DefaultMaxImageBytes,
+		"Maximum bytes a container image may expand to, counting 4 KiB per entry")
+	cmd.Flags().Int64Var(&maxManifestBytes, "max-manifest-bytes", unpacker.DefaultMaxManifestBytes,
+		"Maximum bytes in one manifest, image config or signature bundle")
 	cmd.Flags().IntVar(&maxReferrers, "max-referrers", unpacker.DefaultMaxReferrers,
 		"Maximum number of referrers to download for one image")
+	cmd.Flags().DurationVar(&timeout, "timeout", 10*time.Minute,
+		"Give up when the whole run takes longer than this")
 	cmd.Flags().StringVar(&platform, "platform", "",
 		"Platform to select from an image index, e.g. linux/arm64 (default: crane's, linux/amd64)")
 	cmd.Flags().StringVar(&verifyIdentity, "verify-cosign-identity", "",

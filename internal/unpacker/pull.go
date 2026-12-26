@@ -12,13 +12,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/crane"
+	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
 	"github.com/google/go-containerregistry/pkg/v1/partial"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	digest "github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -37,6 +40,16 @@ import (
 // written to the OCI layout, which no registry knows about.
 func Pull(ctx context.Context, cfg *Config) (string, error) {
 	tmpDir := filepath.Join(cfg.OutputDir, "tmp")
+	// Whatever a previous run left would be filed under this run's digest:
+	// the copy path takes every file in tmp/, and routing looks at what is
+	// there. Cleared on the way in, not on the way out, so a failed run can
+	// still be inspected. referrers/ goes here rather than in FetchReferrers
+	// because a run that does not ask for referrers never gets that far.
+	for _, stale := range []string{"tmp", "referrers", "manifest.json"} {
+		if err := os.RemoveAll(filepath.Join(cfg.OutputDir, stale)); err != nil {
+			return "", fmt.Errorf("clear previous %s: %w", stale, err)
+		}
+	}
 	if err := os.MkdirAll(tmpDir, 0755); err != nil {
 		return "", fmt.Errorf("create tmp dir: %w", err)
 	}
@@ -46,6 +59,11 @@ func Pull(ctx context.Context, cfg *Config) (string, error) {
 	if orasErr == nil {
 		log.Printf("resolved %s to %s", cfg.Image, orasDigest)
 		return orasDigest, nil
+	}
+	// Out of time, a second attempt cannot succeed. Over a limit, it must not:
+	// crane reads a manifest of up to 100 MiB before unpacker sees its size.
+	if ctx.Err() != nil || errors.Is(orasErr, ErrLimit) {
+		return "", orasErr
 	}
 
 	log.Printf("oras failed (%v) — falling back to go-containerregistry", orasErr)
@@ -75,11 +93,28 @@ func newOrasRepository(cfg *Config) (*orasremote.Repository, error) {
 		return nil, fmt.Errorf("parse image reference: %w", err)
 	}
 
+	// oras takes everything before the first slash as a host; crane and docker
+	// config files read "myorg/app" as Docker Hub. Going on would contact, and
+	// offer Docker Hub credentials to, a host called "myorg". Refusing leaves
+	// such a reference to crane.
+	ref, err := name.ParseReference(cfg.Image)
+	if err != nil {
+		return nil, fmt.Errorf("parse image reference: %w", err)
+	}
+	if host := ref.Context().RegistryStr(); host != repo.Reference.Registry &&
+		(host != name.DefaultRegistry || repo.Reference.Registry != "docker.io") {
+		return nil, fmt.Errorf("%s does not name its registry: write it out, as in %s", cfg.Image, ref.Context().Name())
+	}
+
 	if cfg.Insecure {
 		repo.PlainHTTP = true
 	}
 
-	if cfg.Creds != nil && cfg.Creds.Username != "" {
+	auth, err := cfg.credentialsFor()
+	if err != nil {
+		return nil, err
+	}
+	if auth != nil {
 		// Plain HTTP puts basic auth on the wire in the clear. Refusing by
 		// default means a typo'd --insecure against a real registry cannot
 		// leak a password; --insecure-allow-credentials is the way to say
@@ -94,10 +129,12 @@ func newOrasRepository(cfg *Config) (*orasremote.Repository, error) {
 		// different auth host than it is written as.
 		repo.Client = &orasauth.Client{
 			Client: retry.DefaultClient,
-			Cache:  orasauth.DefaultCache,
+			Cache:  orasauth.NewCache(),
 			Credential: orasauth.StaticCredential(repo.Reference.Registry, orasauth.Credential{
-				Username: cfg.Creds.Username,
-				Password: cfg.Creds.Password,
+				Username:     auth.Username,
+				Password:     auth.Password,
+				RefreshToken: auth.IdentityToken,
+				AccessToken:  auth.RegistryToken,
 			}),
 		}
 	}
@@ -115,19 +152,27 @@ func newOrasRepository(cfg *Config) (*orasremote.Repository, error) {
 // is rejected here, and one that under-declares still fails VerifyReader's
 // size check while the bytes are in flight, which is where they actually stop.
 type downloadBudget struct {
-	maxFile   int64
-	remaining int64
+	maxFile     int64
+	maxManifest int64
+	remaining   int64
+	entries     int   // files still allowed, counted by fetchLayers
+	retained    int64 // registry-supplied text kept in memory for the whole run
 }
 
 func newDownloadBudget(lim Limits) *downloadBudget {
 	lim = lim.withDefaults()
-	return &downloadBudget{maxFile: lim.MaxFileBytes, remaining: lim.MaxTotalBytes}
+	return &downloadBudget{maxFile: lim.MaxFileBytes, maxManifest: lim.MaxManifestBytes,
+		remaining: lim.MaxTotalBytes, entries: lim.MaxEntries}
 }
 
 // charge reserves desc.Size against the budget before a byte is fetched.
 func (b *downloadBudget) charge(desc ocispec.Descriptor) error {
 	if b == nil {
 		return nil
+	}
+	if desc.Size < 0 {
+		// Subtracting it below would widen the budget.
+		return fmt.Errorf("blob %s declares a negative size", desc.Digest)
 	}
 	if desc.Size > b.maxFile {
 		return limitErrorf("blob %s declares %d bytes, over the %d byte limit for a single file (--max-file-bytes)",
@@ -138,6 +183,31 @@ func (b *downloadBudget) charge(desc ocispec.Descriptor) error {
 			desc.Digest, desc.Size, b.remaining)
 	}
 	b.remaining -= desc.Size
+	return nil
+}
+
+// chargeMetadata is charge for a manifest or image config, which is held in
+// memory and so gets a much tighter bound of its own.
+func (b *downloadBudget) chargeMetadata(desc ocispec.Descriptor) error {
+	if b != nil && desc.Size > b.maxManifest {
+		return limitErrorf("manifest or config %s declares %d bytes, over the limit of %d (--max-manifest-bytes)",
+			desc.Digest, desc.Size, b.maxManifest)
+	}
+	return b.charge(desc)
+}
+
+// retain charges text that outlives the document it came in. Documents are
+// bounded one at a time; what is kept from each of them adds up.
+func (b *downloadBudget) retain(texts ...string) error {
+	if b == nil {
+		return nil
+	}
+	for _, s := range texts {
+		b.retained += int64(len(s))
+	}
+	if b.retained > b.maxManifest {
+		return limitErrorf("referrers carry more than %d bytes of types and annotations (--max-manifest-bytes)", b.maxManifest)
+	}
 	return nil
 }
 
@@ -154,7 +224,8 @@ func fetchBlobToFile(ctx context.Context, fetcher content.Fetcher, desc ocispec.
 		return fmt.Errorf("fetch blob %s: %w", desc.Digest, err)
 	}
 
-	f, err := os.Create(destPath)
+	// O_EXCL: never follow or replace something already at that name.
+	f, err := os.OpenFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 	if err != nil {
 		rc.Close()
 		return fmt.Errorf("create blob file: %w", err)
@@ -182,6 +253,30 @@ func fetchBlobToFile(ctx context.Context, fetcher content.Fetcher, desc ocispec.
 			filepath.Base(destPath), desc.Digest, copyErr)
 	}
 	return nil
+}
+
+// fetchLayers downloads layers into dir and returns the names written. A
+// manifest may list the same blob twice; it is fetched once.
+func fetchLayers(ctx context.Context, fetcher content.Fetcher, layers []layer, dir string, budget *downloadBudget) ([]string, error) {
+	var names []string
+	seen := map[string]bool{}
+	for _, l := range layers {
+		if seen[l.file] {
+			continue
+		}
+		seen[l.file] = true
+		// Small files are few bytes and still a block and an inode each.
+		if budget != nil {
+			if budget.entries--; budget.entries < 0 {
+				return nil, limitErrorf("more files to download than --max-entries allows")
+			}
+		}
+		if err := fetchBlobToFile(ctx, fetcher, l.Descriptor, filepath.Join(dir, l.file), budget); err != nil {
+			return nil, err
+		}
+		names = append(names, l.file)
+	}
+	return names, nil
 }
 
 // errUseCraneFallback marks the expected "this isn't an OCI artifact" exit from
@@ -271,6 +366,13 @@ func pullWithOras(ctx context.Context, cfg *Config, tmpDir string) (string, erro
 	if err != nil {
 		return "", fmt.Errorf("fetch manifest: %w", err)
 	}
+	// One budget for the whole pull: the total limit is shared across an
+	// artifact's layers, the same way it is during extraction.
+	budget := newDownloadBudget(cfg.Limits)
+	if err := budget.chargeMetadata(desc); err != nil {
+		manifestReader.Close()
+		return "", err
+	}
 	// content.ReadAll hashes the body as it reads and rejects it unless the
 	// bytes match desc.Digest and desc.Size. Without this the registry could
 	// serve any manifest it liked for the requested tag.
@@ -287,53 +389,108 @@ func pullWithOras(ctx context.Context, cfg *Config, tmpDir string) (string, erro
 		return "", fmt.Errorf("%s: %w", reason, errUseCraneFallback)
 	}
 
+	if cfg.Platform != "" {
+		log.Printf("warning: %s is an artifact, not an image: --platform %s has no meaning for it", cfg.Image, cfg.Platform)
+	}
+
 	if err := os.WriteFile(filepath.Join(cfg.OutputDir, "manifest.json"), manifestBytes, 0644); err != nil {
 		return "", fmt.Errorf("write manifest.json: %w", err)
 	}
 
-	// parse layers from manifest
-	var m struct {
-		Layers []struct {
-			MediaType   string            `json:"mediaType"`
-			Digest      string            `json:"digest"`
-			Size        int64             `json:"size"`
-			Annotations map[string]string `json:"annotations"`
-		} `json:"layers"`
-	}
-	if err := json.Unmarshal(manifestBytes, &m); err != nil {
-		return "", fmt.Errorf("parse manifest: %w", err)
+	layers, err := parseLayers(manifestBytes)
+	if err != nil {
+		return "", err
 	}
 
-	// One budget for the whole pull: the total limit is shared across an
-	// artifact's layers, the same way it is during extraction.
-	budget := newDownloadBudget(cfg.Limits)
+	// The content type that ruled out an index above is only what the registry
+	// said. An index has no layers, so a mislabelled one would unpack to an empty
+	// image/ and count as success.
+	if len(layers) == 0 {
+		return "", fmt.Errorf("manifest %s, served as %q, lists no layers: nothing to unpack", desc.Digest, desc.MediaType)
+	}
 
 	// fetch each layer blob directly and write to tmpDir
-	for _, layer := range m.Layers {
-		filename := layer.Annotations["org.opencontainers.image.title"]
-		if filename == "" {
-			// fall back to hex digest as filename
-			parts := strings.SplitN(layer.Digest, ":", 2)
-			if len(parts) == 2 {
-				filename = parts[1]
-			} else {
-				filename = layer.Digest
-			}
-		}
-
-		layerDesc := ocispec.Descriptor{
-			MediaType: layer.MediaType,
-			Digest:    digest.Digest(layer.Digest),
-			Size:      layer.Size,
-		}
-
-		if err := fetchBlobToFile(ctx, repo, layerDesc, filepath.Join(tmpDir, filename), budget); err != nil {
-			return "", err
-		}
+	if _, err := fetchLayers(ctx, repo, layers, tmpDir, budget); err != nil {
+		return "", err
 	}
 
 	// desc is the manifest descriptor: the digest referrers attach to
 	return desc.Digest.String(), nil
+}
+
+// httpsOnly refuses plain HTTP. It wraps crane's transport whenever there are
+// credentials to protect, because --insecure is not the only way there:
+// go-containerregistry falls back to HTTP by itself for localhost and private
+// addresses, and a redirect or token realm can name an http URL.
+type httpsOnly struct{ next http.RoundTripper }
+
+func (h httpsOnly) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Scheme != "https" {
+		return nil, fmt.Errorf("refusing to send credentials over plain HTTP to %s: "+
+			"re-run with --insecure-allow-credentials if that is intended", r.URL.Host)
+	}
+	return h.next.RoundTrip(r)
+}
+
+// manifestLimit applies --max-manifest-bytes to crane, which reads manifests of
+// up to 100 MiB into memory before unpacker sees any of them. It also drops the
+// registry's own claim about what digest a manifest has.
+type manifestLimit struct {
+	next http.RoundTripper
+	max  int64
+}
+
+func (m manifestLimit) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := m.next.RoundTrip(r)
+	if err != nil || !isManifestRequest(r) {
+		return resp, err
+	}
+	// go-containerregistry takes this header for the digest of a schema 1
+	// manifest instead of hashing the body, and on an entry of an index it then
+	// forgets that it was schema 1. The registry could answer for any digest
+	// with any image. Without the header it always hashes.
+	resp.Header.Del("Docker-Content-Digest")
+	if resp.ContentLength > m.max {
+		resp.Body.Close()
+		return nil, m.exceeded()
+	}
+	resp.Body = &limitedBody{ReadCloser: resp.Body, remaining: m.max, exceeded: m.exceeded}
+	return resp, nil
+}
+
+// isManifestRequest looks back through any redirects: the limit belongs to
+// what was asked for, not to the URL the registry sent us on to.
+func isManifestRequest(r *http.Request) bool {
+	for r != nil {
+		if strings.Contains(r.URL.Path, "/manifests/") {
+			return true
+		}
+		if r.Response == nil {
+			return false
+		}
+		r = r.Response.Request
+	}
+	return false
+}
+
+func (m manifestLimit) exceeded() error {
+	return limitErrorf("registry sent a manifest over the limit of %d bytes (--max-manifest-bytes)", m.max)
+}
+
+// limitedBody fails once more than remaining bytes have been read, where
+// io.LimitReader would report a clean end of file.
+type limitedBody struct {
+	io.ReadCloser
+	remaining int64
+	exceeded  func() error
+}
+
+func (b *limitedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if b.remaining -= int64(n); b.remaining < 0 {
+		return 0, b.exceeded()
+	}
+	return n, err
 }
 
 func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
@@ -352,36 +509,32 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 		opts = append(opts, crane.WithPlatform(plat))
 	}
 
+	auth, err := cfg.credentialsFor()
+	if err != nil {
+		return "", err
+	}
+	transport := remote.DefaultTransport
 	if cfg.Insecure {
 		// Same guard as newOrasRepository, for the same reason: an
 		// unverified certificate is a certificate an interceptor can
 		// present, so basic auth over it is basic auth handed away. This
 		// path carries more traffic than the oras one — every image index
 		// and every Docker manifest routes here.
-		if cfg.Creds != nil && cfg.Creds.Username != "" && !cfg.AllowInsecureCredentials {
+		if auth != nil && !cfg.AllowInsecureCredentials {
 			return "", fmt.Errorf("refusing to send credentials over unverified TLS to %s: "+
 				"re-run with --insecure-allow-credentials if that is intended", cfg.Image)
 		}
-		transport := &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec
-		}
-		opts = append(opts, crane.WithTransport(transport))
-	}
-
-	if cfg.Creds != nil {
-		switch {
-		case cfg.Creds.Username != "":
-			opts = append(opts, crane.WithAuth(&authn.Basic{
-				Username: cfg.Creds.Username,
-				Password: cfg.Creds.Password,
-			}))
-		case cfg.Creds.ConfigPath != "":
-			// Reads the file directly rather than pointing DOCKER_CONFIG at it:
-			// that was process-wide state in a library, unsafe under concurrent
-			// use and visible to everything else sharing the process.
-			opts = append(opts, crane.WithAuthFromKeychain(configFileKeychain{path: cfg.Creds.ConfigPath}))
+		transport = &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // what --insecure asks for
 		}
 	}
+	if auth != nil {
+		if !cfg.AllowInsecureCredentials {
+			transport = httpsOnly{transport}
+		}
+		opts = append(opts, crane.WithAuth(authn.FromConfig(*auth)))
+	}
+	opts = append(opts, crane.WithTransport(manifestLimit{transport, cfg.Limits.withDefaults().MaxManifestBytes}))
 
 	img, err := crane.Pull(cfg.Image, opts...)
 	if err != nil {
@@ -393,7 +546,7 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve image digest: %w", err)
 	}
-	img = ociImage{img}
+	img = ociImage{img, ctx, &sync.Mutex{}}
 
 	// crane.Pull is lazy — it has the manifest and none of the blobs, so the
 	// declared sizes are known here and the bytes are not yet on disk.
@@ -404,8 +557,25 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read manifest: %w", err)
 	}
+	if n := len(manifest.Layers); n > maxLayers {
+		return "", tooManyLayers(n)
+	}
 	budget := newDownloadBudget(cfg.Limits)
-	for _, desc := range append([]v1.Descriptor{manifest.Config}, manifest.Layers...) {
+	if err := budget.chargeMetadata(ocispec.Descriptor{
+		Digest: digest.Digest(manifest.Config.Digest.String()),
+		Size:   manifest.Config.Size,
+	}); err != nil {
+		return "", err
+	}
+	if len(manifest.Layers) == 0 {
+		return "", fmt.Errorf("image %s lists no layers: nothing to unpack", servedDigest)
+	}
+	if cfg.Platform != "" {
+		if err := checkPlatform(img, cfg.Platform); err != nil {
+			return "", err
+		}
+	}
+	for _, desc := range manifest.Layers {
 		if err := budget.charge(ocispec.Descriptor{
 			Digest: digest.Digest(desc.Digest.String()),
 			Size:   desc.Size,
@@ -437,6 +607,30 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 	return servedDigest.String(), nil
 }
 
+// checkPlatform holds an image to --platform by what its own config says.
+// crane applies the option only when it picks from an index, and the registry
+// decides whether there is one.
+func checkPlatform(img v1.Image, platform string) error {
+	want, err := v1.ParsePlatform(platform)
+	if err != nil {
+		return fmt.Errorf("parse --platform %q: %w", platform, err)
+	}
+	config, err := img.ConfigFile()
+	if err != nil {
+		return fmt.Errorf("read image config: %w", err)
+	}
+	if config.OS == "" && config.Architecture == "" {
+		log.Printf("warning: the image does not say which platform it is for: --platform %s could not be checked", platform)
+		return nil
+	}
+	// Most configs leave the variant out even when the index entry has it.
+	if config.OS != want.OS || config.Architecture != want.Architecture ||
+		(want.Variant != "" && config.Variant != "" && config.Variant != want.Variant) {
+		return fmt.Errorf("the registry returned an image for %s/%s, not for --platform %s", config.OS, config.Architecture, platform)
+	}
+	return nil
+}
+
 // ociImage wraps a v1.Image so its manifest always declares OCI media types
 // for itself, its config, and its layers — regardless of what the source
 // registry served. umoci (invoked by runUmoci in unpack.go) rejects any
@@ -447,6 +641,50 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 // blob content is rewritten.
 type ociImage struct {
 	v1.Image
+	ctx     context.Context
+	parsing *sync.Mutex
+}
+
+// Layers replaces go-containerregistry's, whose layers each parse the whole
+// manifest again, several times and all at once. A registry can make one that
+// takes a hundred times its size in memory. Here the manifest is parsed once for
+// all, and then only to start each download, one at a time and not after ctx is
+// done.
+func (o ociImage) Layers() ([]v1.Layer, error) {
+	m, err := o.Manifest()
+	if err != nil {
+		return nil, err
+	}
+	layers := make([]v1.Layer, len(m.Layers))
+	for i, desc := range m.Layers {
+		if layers[i], err = partial.CompressedToLayer(ociLayer{o, desc}); err != nil {
+			return nil, err
+		}
+	}
+	return layers, nil
+}
+
+type ociLayer struct {
+	image ociImage
+	desc  v1.Descriptor
+}
+
+func (l ociLayer) Digest() (v1.Hash, error)            { return l.desc.Digest, nil }
+func (l ociLayer) Size() (int64, error)                { return l.desc.Size, nil }
+func (l ociLayer) MediaType() (types.MediaType, error) { return l.desc.MediaType, nil }
+
+// Compressed only starts the download in turn. Reading it is not held up.
+func (l ociLayer) Compressed() (io.ReadCloser, error) {
+	l.image.parsing.Lock()
+	defer l.image.parsing.Unlock()
+	if err := l.image.ctx.Err(); err != nil {
+		return nil, err
+	}
+	served, err := l.image.Image.LayerByDigest(l.desc.Digest)
+	if err != nil {
+		return nil, err
+	}
+	return served.Compressed()
 }
 
 func (o ociImage) MediaType() (types.MediaType, error) {
