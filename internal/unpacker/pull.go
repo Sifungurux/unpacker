@@ -19,6 +19,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
 	"github.com/google/go-containerregistry/pkg/v1/partial"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	digest "github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -94,7 +95,11 @@ func newOrasRepository(cfg *Config) (*orasremote.Repository, error) {
 		repo.PlainHTTP = true
 	}
 
-	if cfg.Creds != nil && cfg.Creds.Username != "" {
+	auth, err := cfg.credentialsFor()
+	if err != nil {
+		return nil, err
+	}
+	if auth != nil {
 		// Plain HTTP puts basic auth on the wire in the clear. Refusing by
 		// default means a typo'd --insecure against a real registry cannot
 		// leak a password; --insecure-allow-credentials is the way to say
@@ -109,10 +114,12 @@ func newOrasRepository(cfg *Config) (*orasremote.Repository, error) {
 		// different auth host than it is written as.
 		repo.Client = &orasauth.Client{
 			Client: retry.DefaultClient,
-			Cache:  orasauth.DefaultCache,
+			Cache:  orasauth.NewCache(),
 			Credential: orasauth.StaticCredential(repo.Reference.Registry, orasauth.Credential{
-				Username: cfg.Creds.Username,
-				Password: cfg.Creds.Password,
+				Username:     auth.Username,
+				Password:     auth.Password,
+				RefreshToken: auth.IdentityToken,
+				AccessToken:  auth.RegistryToken,
 			}),
 		}
 	}
@@ -361,6 +368,20 @@ func pullWithOras(ctx context.Context, cfg *Config, tmpDir string) (string, erro
 	return desc.Digest.String(), nil
 }
 
+// httpsOnly refuses plain HTTP. It wraps crane's transport whenever there are
+// credentials to protect, because --insecure is not the only way there:
+// go-containerregistry falls back to HTTP by itself for localhost and private
+// addresses, and a redirect or token realm can name an http URL.
+type httpsOnly struct{ next http.RoundTripper }
+
+func (h httpsOnly) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Scheme != "https" {
+		return nil, fmt.Errorf("refusing to send credentials over plain HTTP to %s: "+
+			"re-run with --insecure-allow-credentials if that is intended", r.URL.Host)
+	}
+	return h.next.RoundTrip(r)
+}
+
 func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 	tmpDir := filepath.Join(cfg.OutputDir, "tmp")
 
@@ -377,36 +398,32 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 		opts = append(opts, crane.WithPlatform(plat))
 	}
 
+	auth, err := cfg.credentialsFor()
+	if err != nil {
+		return "", err
+	}
+	transport := remote.DefaultTransport
 	if cfg.Insecure {
 		// Same guard as newOrasRepository, for the same reason: an
 		// unverified certificate is a certificate an interceptor can
 		// present, so basic auth over it is basic auth handed away. This
 		// path carries more traffic than the oras one — every image index
 		// and every Docker manifest routes here.
-		if cfg.Creds != nil && cfg.Creds.Username != "" && !cfg.AllowInsecureCredentials {
+		if auth != nil && !cfg.AllowInsecureCredentials {
 			return "", fmt.Errorf("refusing to send credentials over unverified TLS to %s: "+
 				"re-run with --insecure-allow-credentials if that is intended", cfg.Image)
 		}
-		transport := &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec
-		}
-		opts = append(opts, crane.WithTransport(transport))
-	}
-
-	if cfg.Creds != nil {
-		switch {
-		case cfg.Creds.Username != "":
-			opts = append(opts, crane.WithAuth(&authn.Basic{
-				Username: cfg.Creds.Username,
-				Password: cfg.Creds.Password,
-			}))
-		case cfg.Creds.ConfigPath != "":
-			// Reads the file directly rather than pointing DOCKER_CONFIG at it:
-			// that was process-wide state in a library, unsafe under concurrent
-			// use and visible to everything else sharing the process.
-			opts = append(opts, crane.WithAuthFromKeychain(configFileKeychain{path: cfg.Creds.ConfigPath}))
+		transport = &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // what --insecure asks for
 		}
 	}
+	if auth != nil {
+		if !cfg.AllowInsecureCredentials {
+			transport = httpsOnly{transport}
+		}
+		opts = append(opts, crane.WithAuth(authn.FromConfig(*auth)))
+	}
+	opts = append(opts, crane.WithTransport(transport))
 
 	img, err := crane.Pull(cfg.Image, opts...)
 	if err != nil {

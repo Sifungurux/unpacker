@@ -36,6 +36,7 @@ References may be `repo:tag`, `repo@sha256:...`, or `repo:tag@sha256:...` — or
 
 - This is the Go successor to the Python CLI in `../artifact-unpack` (same problem space, different implementation) — confirm with the user which one is the deployed/maintained version before extending either
 - `-k/--insecure` means plain HTTP on the oras path and unverified TLS on the crane path — two different things, one flag. Never default this on, it's meant for local/dev registries only. It does **not** by itself permit credentials over plain HTTP; that needs `--insecure-allow-credentials`
+- Credentials reach both clients through `Config.credentialsFor` only; test that for nil, never `Creds.Username`, which is empty for `--config`. crane needs the `httpsOnly` transport as well, because go-containerregistry drops to plain HTTP by itself for localhost and private addresses
 - Credentials: `UNPACKER_USERNAME`/`UNPACKER_PASSWORD` (the unprefixed `USERNAME`/`PASSWORD` still work but warn — Windows and many CI images set them)
 - `--mediatype` matches a full media type exactly, or a bare word against a whole component of it — not a raw substring
 - Layer compression (gzip / zstd / uncompressed tar) is detected from the bytes, not the media type suffix

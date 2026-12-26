@@ -43,7 +43,7 @@ Options:
 
 Credentials come from `--config <dockerconfig.json>` or the `UNPACKER_USERNAME` / `UNPACKER_PASSWORD` environment variables. The unprefixed `USERNAME` / `PASSWORD` still work but warn: Windows sets `USERNAME` for every login session and many CI images export both, so unpacker could otherwise pick up an unrelated value and send it to a registry.
 
-`--insecure` means two different things depending on which path the manifest routes to: plain HTTP (no TLS at all) on the oras path, and unverified TLS on the crane path. Credentials are **refused over both** — `--insecure` alone will not send a password to a registry that has not proved who it is. Add `--insecure-allow-credentials` when the target really is your own test registry. They are scoped to the registry parsed out of the reference, so they are never offered to another host.
+`--insecure` means two different things depending on which path the manifest routes to: plain HTTP (no TLS at all) on the oras path, and unverified TLS on the crane path. Credentials, from the environment or from `--config`, are **refused over both** — `--insecure` alone will not send a password to a registry that has not proved who it is. Add `--insecure-allow-credentials` when the target really is your own test registry. The same goes for localhost and private-range registries served over plain HTTP, even without `--insecure`. They are scoped to the registry parsed out of the reference, so they are never offered to another host.
 
 ### Media type matching
 

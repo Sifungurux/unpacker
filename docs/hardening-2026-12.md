@@ -141,3 +141,33 @@ requests. `TestDownloadBudget_RejectsNegativeSize`: a 100-byte budget grew to 1 
 
 **Residual, Low.** When crane handles an image it fetches the manifest again, and its 100 MiB cap
 applies to that second response. That is bounded, but not by our flag.
+
+## F19: credentials sent over transports nobody agreed to · High · closed (found here)
+
+**What.** The review lists the insecure-transport refusal under "protections already present". It had
+three holes, all of which put the registry password on the wire:
+
+- The crane guard tested `Creds.Username`, which is empty for `--config`. So `--config --insecure`
+  sent the password over unverified TLS,
+- and over plain HTTP.
+- go-containerregistry falls back to plain HTTP by itself for localhost, `.local` and RFC 1918
+  addresses. Without **any** flag, credentials went out in clear text to such a registry, or to
+  anyone on the path who blocked port 443.
+
+**Change.** `Config.credentialsFor` is the one place credentials come from, for both clients and both
+sources. While there are credentials and no `--insecure-allow-credentials`, crane's transport refuses
+any URL that is not `https`, which also covers redirects and token realms.
+
+**Before.** `TestCredentials_NeverCrossAnInsecureTransportUnasked`: 4 of 10 cases failed.
+**After.** All 10 pass, including the 4 that check the opt-out still works.
+
+**Behaviour change.** A private-range registry served over plain HTTP that worked without a flag now
+needs `--insecure-allow-credentials`.
+
+## F20: `--config` credentials never reached the oras client · Medium · closed (found here)
+
+**What.** Same root cause, same commit. On a private registry with `--config`, the referrers query
+went out anonymously, so `--with-referrers` and every `--verify-*` run failed. It failed closed.
+
+**Before.** `TestFetchReferrers_UsesConfigFileCredentials`: `basic credential not found`.
+**After.** Passes. `TestCredentials_UnrelatedConfigIsNotRefused` guards against over-refusing.
