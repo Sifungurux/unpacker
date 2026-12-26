@@ -108,7 +108,7 @@ For the crane fallback path the subject is the digest **as the registry served i
 
 The same limits bound the **download** phase as well as extraction: a blob whose declared size is over `--max-file-bytes`, or which would take the pull past `--max-total-bytes`, is rejected before a byte of it is fetched. Without that, a registry declaring a 500 GB layer fills the disk before any limit is consulted. `--max-referrers` caps how many attached artifacts one image may pull. Manifests and image configs are read into memory whole, so they have their own, much lower limit, `--max-manifest-bytes`. A run refused over a limit is not retried through the other registry client.
 
-A `.tar.gz` says nothing trustworthy about how far it expands, so when an artifact is extracted as a tarball the extraction is bounded by what is actually written to disk rather than by the sizes the archive declares. `--max-total-bytes` covers the whole artifact — a multi-layer artifact shares one budget across its layers rather than getting the limit per layer. `--max-entries` is shared the same way. It counts the directories a path implies as well as the entries themselves. The same three limits bound the plain-file copy path. Container images have one of their own, `--max-image-bytes` (default 10 GiB): `umoci` has no limits, so each image layer is read through and counted, at 4 KiB per entry plus its content, before `umoci` is started. Exceeding any limit fails the run with an error naming the flag involved, and setuid/setgid/sticky bits are stripped from every extracted file so an archive cannot plant a privileged binary. Raise a limit when an artifact is legitimately larger:
+A `.tar.gz` says nothing trustworthy about how far it expands, so when an artifact is extracted as a tarball the extraction is bounded by what is actually written to disk rather than by the sizes the archive declares. `--max-total-bytes` covers the whole artifact — a multi-layer artifact shares one budget across its layers rather than getting the limit per layer. `--max-entries` is shared the same way. It counts the directories a path implies as well as the entries themselves. The same three limits bound the plain-file copy path. Container images have one of their own, `--max-image-bytes` (default 10 GiB): `umoci` has no limits, so each image layer is read through and counted, at 4 KiB per entry plus its content, before `umoci` is started. Exceeding any limit fails the run with an error naming the flag involved, and setuid/setgid/sticky bits are stripped from every file extracted from an artifact (not from a container image) so an archive cannot plant a privileged binary. Raise a limit when an artifact is legitimately larger:
 
 ```bash
 unpacker --public --max-total-bytes $((4 * 1024 * 1024 * 1024)) --output-dir ./output ghcr.io/myorg/big-artifact:v1
@@ -327,6 +327,7 @@ unpacker/
 │   ├── referrers.go              Referrers API, result.json format
 │   ├── verify.go                 cosign verification
 │   ├── unpack.go                 Unpack logic (tar / umoci / copy), Config, limits
+│   ├── measure.go                Measures an image before umoci unpacks it
 │   └── exit.go                   Exit codes
 ├── scripts/
 │   └── test-integration.sh       Integration test suite
@@ -397,7 +398,7 @@ outright: nothing would attest to the signature at all.
 
 ## Incomplete output
 
-A run can succeed without `image/` holding everything the artifact did. Links and devices in an artifact's archives are never extracted, and layers that do not match `--mediatype` are left out. `result.json` then has an `omitted` list saying what is missing. Check it if you treat `image/` as the whole artifact. Container images are unpacked by `umoci` and do keep their links.
+A run can succeed without `image/` holding everything the artifact did. Links and devices in an artifact's archives are never extracted, and layers that do not match `--mediatype` are left out. `result.json` then has an `omitted` list saying what is missing. Check it if you treat `image/` as the whole artifact. Container images are unpacked by `umoci` and do keep their links; device nodes become empty files, and are listed.
 
 ## Exit codes
 
@@ -441,10 +442,14 @@ the signal. A second signal kills the process at once.
 
 ## Extracted file modes
 
-Modes come from the archive, so unpacker constrains them: setuid, setgid and
+For artifacts, modes come from the archive, so unpacker constrains them: setuid, setgid and
 sticky are dropped, group- and world-write are masked off, and an entry is
 always at least owner-readable — a `0000` file in an archive does not produce a
 tree you cannot read back.
+
+**Container images are different.** `umoci` reproduces the modes the image has,
+including setuid and world-writable ones. Do not run unpacker as root on an image
+you do not trust: a setuid file would then belong to root.
 
 ## Platform selection
 

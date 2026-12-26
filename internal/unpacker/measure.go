@@ -1,0 +1,312 @@
+package unpacker
+
+import (
+	"archive/tar"
+	"compress/gzip"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+
+	"github.com/klauspost/compress/zstd"
+)
+
+// Measuring an image before umoci unpacks it.
+//
+// umoci has no limits of its own, and the sizes a manifest declares are
+// compressed ones, so a few honest kilobytes can still fill a disk. Each layer
+// is therefore read through once and what it really expands to is counted.
+// umoci then reads the same bytes from the same files, so this has to see in
+// them what umoci sees: the same decompressor, the same trailing data, the same
+// links. TestImageMeter_NeverCountsLessThanUmociMakes compares the two.
+//
+// The price is decompressing every layer twice.
+
+// entryCost is what each file or directory is charged on top of its content: a
+// file system block, so that millions of empty ones count for something too.
+const entryCost = 4096
+
+// What umoci may hold in zstd decoders. It never frees one until it exits, so
+// all of an image's layers share this. Besides its window, each costs a little
+// for buffers.
+const (
+	zstdMemory   = 2 << 30
+	zstdOverhead = 4 << 20
+)
+
+// measureLayers holds an image to --max-image-bytes, and refuses what umoci
+// cannot be trusted with. It returns the entries umoci will not reproduce.
+func measureLayers(ctx context.Context, tmpDir string, layers []layer, lim Limits) (skipped map[byte]int, err error) {
+	m := newImageMeter(lim.MaxImageBytes)
+	zstdLayers := 0
+	for _, l := range layers {
+		if strings.HasSuffix(l.MediaType, "+zstd") {
+			zstdLayers++
+		}
+	}
+	if zstdLayers > 0 {
+		m.zstdWindow = uint64(min(max(zstdMemory/zstdLayers-zstdOverhead, zstd.MinWindowSize), maxZstdWindow))
+	}
+	for _, l := range layers {
+		if err := m.measureLayer(ctx, tmpDir, l); err != nil {
+			return nil, fmt.Errorf("layer %s: %w", l.Digest, err)
+		}
+		if m.remaining < 0 {
+			return nil, limitErrorf("image expands past the limit of %d bytes (--max-image-bytes)", lim.MaxImageBytes)
+		}
+	}
+	return m.skipped, nil
+}
+
+// imageMeter follows an image's layers the way umoci applies them.
+type imageMeter struct {
+	remaining  int64
+	zstdWindow uint64
+	skipped    map[byte]int
+	previous   []string // where the last entry went, for pathElements
+
+	// links are the symlinks that exist at this point, by resolved path. They
+	// matter because umoci creates the directories a link points at, however
+	// many, when an entry is written through it.
+	links map[string]imageLink
+	below map[string]int // how many links are at or under a path
+	layer int
+}
+
+type imageLink struct {
+	target string
+	layer  int
+}
+
+func newImageMeter(limit int64) *imageMeter {
+	return &imageMeter{remaining: limit, zstdWindow: maxZstdWindow,
+		skipped: map[byte]int{}, links: map[string]imageLink{}, below: map[string]int{}}
+}
+
+// measureLayer takes what l expands to off m.remaining, and stops reading once
+// that is negative.
+func (m *imageMeter) measureLayer(ctx context.Context, tmpDir string, l layer) error {
+	src, err := blobPath(tmpDir, l)
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	// Decoded by media type, which is how umoci chooses, and not by sniffing as
+	// the tar path does: bytes that are a small gzip to one reader and a large
+	// tar to the other would be measured as the first and unpacked as the second.
+	var stream io.Reader
+	drain := false
+	switch {
+	case strings.HasSuffix(l.MediaType, ".tar"):
+		stream = f
+	case strings.HasSuffix(l.MediaType, ".tar+gzip"):
+		gz, err := gzip.NewReader(f)
+		if err != nil {
+			return fmt.Errorf("open gzip: %w", err)
+		}
+		defer gz.Close()
+		stream = gz
+	case strings.HasSuffix(l.MediaType, ".tar+zstd"):
+		zr, err := zstd.NewReader(f, zstd.WithDecoderMaxWindow(m.zstdWindow))
+		if err != nil {
+			return fmt.Errorf("open zstd: %w", err)
+		}
+		defer zr.Close()
+		stream = zr
+		// umoci reads on after the end of the tar, and a later frame can ask
+		// for a window of its own.
+		drain = true
+	default:
+		return fmt.Errorf("cannot unpack a layer of type %q", l.MediaType)
+	}
+	stream = ctxReader{ctx, stream}
+
+	m.layer++
+	m.previous = nil
+	err = m.measureTar(ctx, tar.NewReader(stream))
+	if err == nil && drain && m.remaining >= 0 {
+		_, err = io.Copy(io.Discard, stream)
+	}
+	if errors.Is(err, zstd.ErrWindowSizeExceeded) {
+		return limitErrorf("its zstd window is over the %d bytes this image may use per layer", m.zstdWindow)
+	}
+	return err
+}
+
+func (m *imageMeter) measureTar(ctx context.Context, tr *tar.Reader) error {
+	for m.remaining >= 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read tar entry: %w", err)
+		}
+		if err := m.entry(hdr); err != nil {
+			return fmt.Errorf("entry %q: %w", hdr.Name, err)
+		}
+		n, err := io.Copy(io.Discard, io.LimitReader(tr, max(m.remaining, 0)+1))
+		if err != nil {
+			return fmt.Errorf("read %q: %w", hdr.Name, err)
+		}
+		m.remaining -= n
+	}
+	return nil
+}
+
+// entry charges one tar entry, content aside, and keeps track of what it does
+// to the links. The steps are those of UnpackEntry in umoci's oci/layer.
+func (m *imageMeter) entry(hdr *tar.Header) error {
+	m.remaining -= int64(len(hdr.Name) + len(hdr.Linkname))
+	for _, v := range hdr.PAXRecords {
+		m.remaining -= int64(len(v))
+	}
+	name := path.Clean("/" + hdr.Name)
+	if name == "/" {
+		m.remaining -= entryCost
+		return nil
+	}
+	dir, base := path.Split(name)
+	dir, err := m.resolve(dir)
+	if err != nil {
+		return err
+	}
+	name = dir + "/" + base
+
+	var added int
+	m.previous, added = pathElements(m.previous, name)
+	m.remaining -= int64(added) * entryCost
+
+	if removed, ok := strings.CutPrefix(base, ".wh."); ok {
+		switch removed {
+		case ".", "..":
+			// umoci joins this to the directory and deletes the result, which
+			// for ".." at the top is the directory *around* the image.
+			return errors.New("it is a whiteout that names a directory above itself")
+		case "", ".wh..opq":
+			name = dir
+		default:
+			name = dir + "/" + removed
+		}
+		m.forget(name, m.layer) // what this layer has put there stays
+		return nil
+	}
+
+	if hdr.Typeflag == tar.TypeDir {
+		m.unlink(name)
+		return nil
+	}
+	m.forget(name, m.layer+1)
+	switch hdr.Typeflag {
+	case tar.TypeSymlink:
+		m.link(name, hdr.Linkname)
+	case tar.TypeLink:
+		// A hard link to a symlink is that symlink again, in another place.
+		dir, base := path.Split(path.Clean("/" + hdr.Linkname))
+		if dir, err = m.resolve(dir); err != nil {
+			return err
+		}
+		if l, ok := m.links[dir+"/"+base]; ok {
+			m.link(name, l.target)
+		}
+	case tar.TypeChar, tar.TypeBlock:
+		m.skipped[hdr.Typeflag]++ // rootless umoci leaves an empty file
+	}
+	return nil
+}
+
+func (m *imageMeter) link(name, target string) {
+	m.unlink(name)
+	m.links[name] = imageLink{target, m.layer}
+	for p := name; p != "/" && p != "."; p = path.Dir(p) {
+		m.below[p]++
+	}
+}
+
+func (m *imageMeter) unlink(name string) {
+	if _, ok := m.links[name]; !ok {
+		return
+	}
+	delete(m.links, name)
+	for p := name; p != "/" && p != "."; p = path.Dir(p) {
+		if m.below[p]--; m.below[p] == 0 {
+			delete(m.below, p)
+		}
+	}
+}
+
+// forget drops the links at or under name that came before the given layer.
+func (m *imageMeter) forget(name string, before int) {
+	if name != "" && m.below[name] == 0 {
+		return
+	}
+	for p, l := range m.links {
+		if l.layer < before && (p == name || strings.HasPrefix(p, name+"/")) {
+			m.unlink(p)
+		}
+	}
+}
+
+// resolve follows the image's own links in dir, inside the image, and returns
+// a path with no trailing slash: "" is the root. Paths longer than any system
+// accepts, and link chains that go nowhere, are refused; umoci fails on them.
+func (m *imageMeter) resolve(dir string) (string, error) {
+	const maxPath, maxSteps = 4096, 10_000
+	if len(m.links) == 0 {
+		return strings.TrimSuffix(path.Clean("/"+dir), "/"), nil
+	}
+	todo := strings.Split(dir, "/")
+	resolved := ""
+	for steps := 0; len(todo) > 0; steps++ {
+		if steps > maxSteps || len(resolved) > maxPath {
+			return "", errors.New("its path is too long or loops")
+		}
+		next := todo[0]
+		todo = todo[1:]
+		switch next {
+		case "", ".":
+			continue
+		case "..":
+			resolved = resolved[:max(strings.LastIndexByte(resolved, '/'), 0)]
+			continue
+		}
+		candidate := resolved + "/" + next
+		l, ok := m.links[candidate]
+		if !ok {
+			resolved = candidate
+			continue
+		}
+		if path.IsAbs(l.target) {
+			resolved = ""
+		}
+		todo = append(strings.Split(l.target, "/"), todo...)
+	}
+	return resolved, nil
+}
+
+// pathElements splits an entry's name, and counts what the entry adds: itself,
+// and the parent directories it does not share with the previous entry, since
+// extracting it creates those too. Archives list siblings together, so this is
+// close to the real count without remembering every path. It can count a
+// directory twice in an archive that jumps around, never too few, provided the
+// name has no links left to follow.
+func pathElements(previous []string, name string) (elements []string, added int) {
+	elements = strings.Split(filepath.Clean("/" + name)[1:], "/")
+	shared := 0
+	for shared < len(elements)-1 && shared < len(previous) && elements[shared] == previous[shared] {
+		shared++
+	}
+	return elements, len(elements) - shared
+}

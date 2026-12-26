@@ -1,0 +1,202 @@
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/klauspost/compress/zstd"
+	digest "github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+)
+
+func plainTar(t *testing.T, headers ...*tar.Header) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, hdr := range headers {
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tw.Close()
+	return buf.Bytes()
+}
+
+// imageOf serves an image as v1. blobs are the layers as sent, tars what each
+// one decompresses to.
+func (r *lyingRegistry) imageOf(mediaType string, blobs, tars [][]byte) {
+	var layers, diffIDs []string
+	for i := range blobs {
+		layers = append(layers, descriptor(mediaType, r.blob(blobs[i]), len(blobs[i])))
+		diffIDs = append(diffIDs, fmt.Sprintf("%q", digest.FromBytes(tars[i])))
+	}
+	config := fmt.Appendf(nil, `{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[%s]}}`, strings.Join(diffIDs, ","))
+	r.content["manifests/v1"] = served{contentType: ocispec.MediaTypeImageManifest,
+		body: manifestOf(ocispec.MediaTypeImageConfig, r.blob(config), len(config), layers...)}
+}
+
+func requireUmoci(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("umoci"); err != nil {
+		t.Skip("umoci is not installed")
+	}
+}
+
+// umoci turns a whiteout called ".wh..." into "delete ..". Its root filesystem
+// was a direct child of the output directory, so that deleted everything the
+// user had there, and the default output directory is the current one.
+func TestCLI_WhiteoutCannotDeleteTheOutputDir(t *testing.T) {
+	requireUmoci(t)
+	hello := &tar.Header{Name: "hello", Mode: 0644}
+	for name, entries := range map[string][]*tar.Header{
+		"parent":                {{Name: ".wh...", Mode: 0644}},
+		"parent, then content":  {{Name: "nope/.wh...", Mode: 0644}, {Name: ".wh...", Mode: 0644}, hello},
+		"the root itself":       {{Name: ".wh..", Mode: 0644}, hello},
+		"the root from a child": {{Name: "nope/.wh...", Mode: 0644}, hello},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newLyingRegistry(t)
+			layer := plainTar(t, entries...)
+			r.imageOf(ocispec.MediaTypeImageLayer, [][]byte{layer}, [][]byte{layer})
+			out := filepath.Join(t.TempDir(), "several", "levels", "down")
+			precious := filepath.Join(out, "src", "main.go")
+			if err := os.MkdirAll(filepath.Dir(precious), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(precious, []byte("mine"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			err := runCLI("-p", "-o", out, r.addr+"/a:v1")
+			if _, statErr := os.Stat(precious); statErr != nil {
+				t.Errorf("the user's file is gone: %v", statErr)
+			}
+			assertNoImage(t, out, err)
+		})
+	}
+}
+
+// Moving a directory to another parent needs write permission on it.
+func TestCLI_ReadOnlyRootIsPublished(t *testing.T) {
+	requireUmoci(t)
+	r := newLyingRegistry(t)
+	layer := plainTar(t, &tar.Header{Name: "./", Typeflag: tar.TypeDir, Mode: 0555}, &tar.Header{Name: "hello", Mode: 0644})
+	r.imageOf(ocispec.MediaTypeImageLayer, [][]byte{layer}, [][]byte{layer})
+	out := t.TempDir()
+	for range 2 { // the second run has to replace it
+		if err := runCLI("-p", "-o", out, r.addr+"/a:v1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	image := filepath.Join(out, "image")
+	if fi, err := os.Stat(image); err != nil || fi.Mode().Perm() != 0555 {
+		t.Errorf("image/ = %v, %v, want mode 0555 as the image says", fi, err)
+	}
+	os.Chmod(image, 0755) //nolint:errcheck // so that TempDir can clean up
+}
+
+func zstdOf(t *testing.T, window int, content []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w, err := zstd.NewWriter(&buf, zstd.WithWindowSize(window), zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write(content) //nolint:errcheck // in memory
+	w.Flush()        //nolint:errcheck // so the header states a window and not a size
+	w.Close()
+	return buf.Bytes()
+}
+
+// umoci reads past the end of the tar, and never frees a zstd decoder.
+func TestCLI_ZstdWindowsAreBoundedForUmoci(t *testing.T) {
+	requireUmoci(t)
+	small := plainTar(t, &tar.Header{Name: "hello", Mode: 0644})
+	junk := make([]byte, 1024)
+	repeat := func(b []byte, n int) (out [][]byte) {
+		for range n {
+			out = append(out, b)
+		}
+		return out
+	}
+	for name, tc := range map[string]struct {
+		blob, tar []byte
+		layers    int
+		refused   bool
+	}{
+		"huge window after the tar": {append(zstdOf(t, 1<<20, small), zstdOf(t, zstd.MaxWindowSize, junk)...),
+			append(bytes.Clone(small), junk...), 1, true},
+		"large windows in many layers": {zstdOf(t, 64<<20, small), small, 60, true},
+		"ordinary windows":             {zstdOf(t, 8<<20, small), small, 60, false},
+		"one large window":             {zstdOf(t, 128<<20, small), small, 1, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newLyingRegistry(t)
+			r.imageOf(ocispec.MediaTypeImageLayerZstd, repeat(tc.blob, tc.layers), repeat(tc.tar, tc.layers))
+			out := t.TempDir()
+			err := runCLI("-p", "-o", out, r.addr+"/a:v1")
+			if !tc.refused {
+				if err != nil {
+					t.Errorf("an ordinary image was refused: %v", err)
+				}
+				return
+			}
+			assertNoImage(t, out, err)
+			assertLimit(t, err)
+		})
+	}
+}
+
+// umoci follows the image's own symlinks and creates what they point at.
+func TestCLI_SymlinksCannotHideDirectories(t *testing.T) {
+	requireUmoci(t)
+	deep := strings.Repeat("a/", 200)
+	link := func(name, target string, kind byte) *tar.Header {
+		return &tar.Header{Name: name, Linkname: target, Typeflag: kind, Mode: 0777}
+	}
+	var direct, hard, swapped []*tar.Header
+	hard = append(hard, link("long", deep, tar.TypeSymlink))
+	swapped = append(swapped, link("s", "x/"+deep, tar.TypeSymlink))
+	for i := range 10 {
+		direct = append(direct, link(fmt.Sprintf("s%d", i), fmt.Sprintf("d%d/%s", i, deep), tar.TypeSymlink),
+			&tar.Header{Name: fmt.Sprintf("s%d/f", i), Mode: 0644})
+		hard = append(hard, link(fmt.Sprintf("h%d/l", i), "long", tar.TypeLink),
+			&tar.Header{Name: fmt.Sprintf("h%d/l/f", i), Mode: 0644})
+		swapped = append(swapped, link("x", fmt.Sprintf("d%d", i), tar.TypeSymlink), &tar.Header{Name: "s/f", Mode: 0644})
+	}
+	for name, headers := range map[string][]*tar.Header{"direct": direct, "through hard links": hard, "through a swapped link": swapped} {
+		t.Run(name, func(t *testing.T) {
+			r := newLyingRegistry(t)
+			layer := plainTar(t, headers...)
+			r.imageOf(ocispec.MediaTypeImageLayer, [][]byte{layer}, [][]byte{layer})
+			out := t.TempDir()
+			err := runCLI("-p", "-o", out, "--max-image-bytes", "4096000", r.addr+"/a:v1") // 1000 entries
+			made := 0
+			filepath.WalkDir(filepath.Join(out, "image"), func(string, fs.DirEntry, error) error { made++; return nil }) //nolint:errcheck // counting
+			if made > 1000 {
+				t.Errorf("made %d entries under a limit worth 1000", made)
+			}
+			assertLimit(t, err)
+		})
+	}
+}
+
+func TestCLI_DeviceNodesAreRecordedAsOmitted(t *testing.T) {
+	requireUmoci(t)
+	r := newLyingRegistry(t)
+	layer := plainTar(t, &tar.Header{Name: "disk", Typeflag: tar.TypeBlock, Mode: 0644})
+	r.imageOf(ocispec.MediaTypeImageLayer, [][]byte{layer}, [][]byte{layer})
+	out := t.TempDir()
+	if err := runCLI("-p", "-o", out, r.addr+"/a:v1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := readResult(t, out).Omitted; len(got) != 1 || !strings.Contains(got[0], "block device x1") {
+		t.Errorf("omitted = %q, want the block device", got)
+	}
+}

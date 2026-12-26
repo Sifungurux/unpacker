@@ -127,5 +127,8 @@ jobs:
           printf '%s  %s\n' "$ORAS_SHA256" oras.tgz "$UMOCI_SHA256" umoci | sha256sum -c -
           tar xzf oras.tgz oras
           sudo install -m 755 oras umoci /usr/local/bin/
+      # Again, because the tests that need the real umoci skip without it.
+      - name: Unit tests with umoci
+        run: go test ./...
       - name: Integration suite (contract)
         run: SUITES=contract ./scripts/test-integration.sh

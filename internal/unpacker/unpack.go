@@ -182,6 +182,10 @@ func parseLayers(manifestBytes []byte, reserved ...string) ([]layer, error) {
 func Unpack(ctx context.Context, cfg *Config) (omitted []string, err error) {
 	imageDir := filepath.Join(cfg.OutputDir, "image")
 	stagingDir := filepath.Join(cfg.OutputDir, ".image.staging")
+	// One level further down, because umoci is known to delete ".." when told
+	// to. measureLayers refuses that, and if it ever misses a way of asking,
+	// this is a directory with nothing else in it.
+	builtDir := filepath.Join(stagingDir, "rootfs")
 	previousDir := filepath.Join(cfg.OutputDir, ".image.previous")
 
 	// A previous crash could have left either behind; umoci also refuses to
@@ -192,9 +196,23 @@ func Unpack(ctx context.Context, cfg *Config) (omitted []string, err error) {
 		}
 	}
 
-	if omitted, err = unpackInto(ctx, cfg, stagingDir); err != nil {
+	if err := os.MkdirAll(stagingDir, 0755); err != nil {
+		return nil, fmt.Errorf("create staging dir: %w", err)
+	}
+	if omitted, err = unpackInto(ctx, cfg, builtDir); err != nil {
 		RemoveTree(stagingDir) //nolint:errcheck // already returning an error
 		return nil, err
+	}
+
+	// A directory can only move to another parent if it is writable, and an
+	// image may say that its root is not.
+	built, err := os.Lstat(builtDir)
+	if err == nil {
+		err = os.Chmod(builtDir, built.Mode().Perm()|0700)
+	}
+	if err != nil {
+		RemoveTree(stagingDir) //nolint:errcheck // already returning an error
+		return nil, fmt.Errorf("prepare image dir: %w", err)
 	}
 
 	// The old tree is moved aside rather than deleted in place, so something
@@ -205,11 +223,15 @@ func Unpack(ctx context.Context, cfg *Config) (omitted []string, err error) {
 		RemoveTree(stagingDir) //nolint:errcheck // already returning an error
 		return nil, fmt.Errorf("move previous image dir aside: %w", err)
 	}
-	if err := os.Rename(stagingDir, imageDir); err != nil {
+	if err := os.Rename(builtDir, imageDir); err != nil {
 		os.Rename(previousDir, imageDir) //nolint:errcheck // best effort, already returning an error
 		RemoveTree(stagingDir)           //nolint:errcheck // same
 		return nil, fmt.Errorf("publish image dir: %w", err)
 	}
+	if err := os.Chmod(imageDir, built.Mode().Perm()); err != nil {
+		log.Printf("warning: could not restore the mode of %s: %v", imageDir, err)
+	}
+	RemoveTree(stagingDir) //nolint:errcheck // empty by now, and cleared by the next run
 	if err := RemoveTree(previousDir); err != nil {
 		log.Printf("warning: could not remove the previous image, left in %s: %v", previousDir, err)
 	}
@@ -286,10 +308,16 @@ func unpackInto(ctx context.Context, cfg *Config, imageDir string) (omitted []st
 			}
 			return omitted, err
 		}
-		if err := measureLayers(ctx, tmpDir, layers, lim); err != nil {
+		skipped, err := measureLayers(ctx, tmpDir, layers, lim)
+		if err != nil {
 			return nil, err
 		}
-		return nil, runUmoci(ctx, tmpDir, imageDir)
+		if len(skipped) > 0 {
+			omitted = append(omitted, fmt.Sprintf("%d device nodes, left as empty files: %s",
+				totalSkipped(skipped), describeSkipped(skipped)))
+			log.Printf("warning: not in image/: %s", omitted[0])
+		}
+		return omitted, runUmoci(ctx, tmpDir, imageDir)
 	}
 
 	if n := len(layers) - len(allowed); n > 0 {
@@ -597,112 +625,13 @@ func describeSkipped(skipped map[byte]int) string {
 	return strings.Join(parts, ", ")
 }
 
-// measureLayers holds an image to --max-image-bytes before umoci unpacks it.
-// umoci has no limits of its own, and the sizes a manifest declares are
-// compressed ones, so a few honest kilobytes can still fill a disk. Each layer
-// is therefore read through once and what it really expands to is counted.
-// umoci then reads the same bytes from the same files.
-//
-// The price is decompressing every layer twice.
-func measureLayers(ctx context.Context, tmpDir string, layers []layer, lim Limits) error {
-	remaining := lim.MaxImageBytes
-	for _, l := range layers {
-		if err := measureLayer(ctx, tmpDir, l, &remaining); err != nil {
-			return fmt.Errorf("layer %s: %w", l.Digest, err)
-		}
-		if remaining < 0 {
-			return limitErrorf("image expands past the limit of %d bytes (--max-image-bytes)", lim.MaxImageBytes)
-		}
-	}
-	return nil
-}
+// maxZstdWindow caps memory the decoder allocates because a frame header says
+// so: up to 512 MiB for a blob of a few KiB. 128 MiB is what the zstd tool needs
+// at its highest level.
+const maxZstdWindow = 128 << 20
 
-// entryCost is what each file or directory is charged on top of its content: a
-// file system block, so that millions of empty ones count for something too.
-const entryCost = 4096
-
-// measureLayer takes what l expands to off remaining, and stops reading once
-// that is negative.
-func measureLayer(ctx context.Context, tmpDir string, l layer, remaining *int64) error {
-	src, err := blobPath(tmpDir, l)
-	if err != nil {
-		return err
-	}
-	f, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	// Decoded by media type, which is how umoci chooses, and not by sniffing as
-	// the tar path does: bytes that are a small gzip to one reader and a large
-	// tar to the other would be measured as the first and unpacked as the second.
-	var stream io.Reader
-	switch {
-	case strings.HasSuffix(l.MediaType, ".tar"):
-		stream = f
-	case strings.HasSuffix(l.MediaType, ".tar+gzip"):
-		gz, err := gzip.NewReader(f)
-		if err != nil {
-			return fmt.Errorf("open gzip: %w", err)
-		}
-		defer gz.Close()
-		stream = gz
-	case strings.HasSuffix(l.MediaType, ".tar+zstd"):
-		zr, err := newZstdReader(f)
-		if err != nil {
-			return fmt.Errorf("open zstd: %w", err)
-		}
-		defer zr.Close()
-		stream = zr
-	default:
-		return fmt.Errorf("cannot unpack a layer of type %q", l.MediaType)
-	}
-
-	tr := tar.NewReader(ctxReader{ctx, stream})
-	var previous []string
-	for *remaining >= 0 {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("read tar entry: %w", err)
-		}
-		var added int
-		previous, added = pathElements(previous, hdr.Name)
-		*remaining -= int64(added) * entryCost
-		for _, v := range hdr.PAXRecords {
-			*remaining -= int64(len(v))
-		}
-		n, err := io.Copy(io.Discard, io.LimitReader(tr, max(*remaining, 0)+1))
-		if err != nil {
-			return fmt.Errorf("read %s: %w", hdr.Name, err)
-		}
-		*remaining -= n
-	}
-	return nil
-}
-
-// pathElements splits an entry's name, and counts what the entry adds: itself,
-// and the parent directories it does not share with the previous entry, since
-// extracting it creates those too. Archives list siblings together, so this is
-// close to the real count without remembering every path. It can count a
-// directory twice in an archive that jumps around, never too few.
-func pathElements(previous []string, name string) (path []string, added int) {
-	path = strings.Split(filepath.Clean("/" + name)[1:], "/")
-	shared := 0
-	for shared < len(path)-1 && shared < len(previous) && path[shared] == previous[shared] {
-		shared++
-	}
-	return path, len(path) - shared
-}
-
-// newZstdReader caps the window, which is memory the decoder allocates because
-// a frame header says so: up to 512 MiB for a blob of a few KiB. 128 MiB is
-// what the zstd tool needs at its highest level.
 func newZstdReader(r io.Reader) (*zstd.Decoder, error) {
-	return zstd.NewReader(r, zstd.WithDecoderMaxWindow(128<<20))
+	return zstd.NewReader(r, zstd.WithDecoderMaxWindow(maxZstdWindow))
 }
 
 func runUmoci(ctx context.Context, tmpDir, imageDir string) error {

@@ -120,12 +120,12 @@ func TestMeasureLayer_DecodesAsUmociWould(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "x"), buf.Bytes(), 0644); err != nil {
 				t.Fatal(err)
 			}
-			remaining := int64(10 << 20)
-			err := measureLayer(context.Background(), dir, l, &remaining)
+			m := newImageMeter(10 << 20)
+			err := m.measureLayer(context.Background(), dir, l)
 			if (err == nil) != wantRead {
 				t.Fatalf("error = %v, want readable = %v", err, wantRead)
 			}
-			if used := 10<<20 - remaining; wantRead && used < 1<<20 {
+			if used := 10<<20 - m.remaining; wantRead && used < 1<<20 {
 				t.Errorf("charged %d bytes for a 1 MiB file", used)
 			}
 		})
@@ -151,11 +151,11 @@ func TestMeasureLayer_ChargesPathsAndAttributes(t *testing.T) {
 				t.Fatal(err)
 			}
 			l := layer{Descriptor: ocispec.Descriptor{MediaType: ocispec.MediaTypeImageLayer, Digest: digest.FromBytes(buf.Bytes())}, file: "x"}
-			remaining := int64(1 << 30)
-			if err := measureLayer(context.Background(), dir, l, &remaining); err != nil {
+			m := newImageMeter(1 << 30)
+			if err := m.measureLayer(context.Background(), dir, l); err != nil {
 				t.Fatal(err)
 			}
-			if used := 1<<30 - remaining; used < 250*entryCost {
+			if used := 1<<30 - m.remaining; used < 250*entryCost {
 				t.Errorf("charged only %d bytes", used)
 			}
 		})

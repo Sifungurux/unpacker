@@ -480,3 +480,48 @@ and are now extracted. Test: `TestCLI_OmittedContentIsRecorded`.
 - A referrer that is itself an index is kept as its `manifest.json`, without its children.
 - Removing an old `image/` does not stop at `--timeout`.
 - Parsing a manifest takes up to about 700 MiB at the 4 MiB limit (extrapolated by the review).
+
+# Scan 4
+
+A third fresh reviewer, this time given umoci's source, plus the static tools, which had nothing new.
+Everything above Low was where unpacker hands an image to umoci. Tests are in
+`cmd/unpacker/hostile_image_test.go`; each failed before its fix and passes after.
+
+## F35: a layer could delete the whole output directory · High · closed
+
+umoci 0.6.0 reads a whiteout named `.wh...` as "delete `..`". Its root filesystem was a direct child of
+`--output-dir`, so an image with that one empty entry deleted everything in it, including files that
+were never unpacker's. The default is the current directory. With further entries the run still
+exited 0. Such names are now refused, and images are built one level further down, so a form we have
+not thought of would only delete unpacker's own staging directory.
+Test: `TestCLI_WhiteoutCannotDeleteTheOutputDir`. An upstream bug, worth reporting there privately.
+
+## F36: zstd windows added up inside umoci · High · closed
+
+umoci never frees a zstd decoder until it exits. Measured here: 50 layers with 1 MiB windows took
+184 MB, 40 with 8 MiB took 490 MB. The window cap is now 2 GiB shared by all of an image's zstd
+layers, at most 128 MiB each. 60 layers with ordinary 8 MiB windows still unpack.
+Test: `TestCLI_ZstdWindowsAreBoundedForUmoci`.
+
+## F37: the zstd cap stopped at the end of the tar · Medium · closed
+
+umoci reads on, and a later frame could ask for 512 MiB. The measuring now reads on too. Same test.
+
+## F38: symlinks hid directories from `--max-image-bytes` · Medium · closed
+
+umoci creates whatever directories a symlink points at when an entry is written through it. The
+measuring now follows links as umoci does, across layers, whiteouts and hard links to links.
+Tests: `TestCLI_SymlinksCannotHideDirectories`, and `TestImageMeter_NeverCountsLessThanUmociMakes`,
+which applies 150 random hostile images with the real umoci and compares both the count and where
+every link ended up. Five deliberate mistakes in the meter each made it fail.
+
+F35 to F38 share one commit, because the new `measure.go` is the fix for all of them.
+
+## Low
+
+- Fixed: the README said setuid and world-writable bits are stripped from everything. For container
+  images they are not, and it now says so.
+- Fixed: device nodes, which umoci replaces by empty files, are listed in `omitted`.
+- Open: a referrer skipped for having no subject is only logged (part of F15).
+- Open: on a case-insensitive file system, such as a Mac's, links whose names differ only in case are
+  counted separately although umoci sees one.
