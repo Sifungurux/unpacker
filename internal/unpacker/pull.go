@@ -397,7 +397,8 @@ func (h httpsOnly) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 // manifestLimit applies --max-manifest-bytes to crane, which reads manifests of
-// up to 100 MiB into memory before unpacker sees any of them.
+// up to 100 MiB into memory before unpacker sees any of them. It also drops the
+// registry's own claim about what digest a manifest has.
 type manifestLimit struct {
 	next http.RoundTripper
 	max  int64
@@ -408,6 +409,11 @@ func (m manifestLimit) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil || !isManifestRequest(r) {
 		return resp, err
 	}
+	// go-containerregistry takes this header for the digest of a schema 1
+	// manifest instead of hashing the body, and on an entry of an index it then
+	// forgets that it was schema 1. The registry could answer for any digest
+	// with any image. Without the header it always hashes.
+	resp.Header.Del("Docker-Content-Digest")
 	if resp.ContentLength > m.max {
 		resp.Body.Close()
 		return nil, m.exceeded()
