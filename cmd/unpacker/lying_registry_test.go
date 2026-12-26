@@ -169,3 +169,15 @@ func TestCLI_MislabelledIndexIsNotAnEmptyArtifact(t *testing.T) {
 		})
 	}
 }
+
+// Asked for arm64, a registry can answer with a lone amd64 manifest.
+func TestCLI_PlatformIsCheckedWithoutAnIndex(t *testing.T) {
+	r := newLyingRegistry(t)
+	manifest := r.image("amd64", "amd64")
+	r.content["manifests/v1"] = served{contentType: ocispec.MediaTypeImageManifest, body: manifest}
+	out := t.TempDir()
+	assertNoImage(t, out, runCLI("-p", "-o", out, "--platform", "linux/arm64", r.addr+"/a:v1"))
+	if err := runCLI("-p", "-o", t.TempDir(), "--platform", "linux/amd64", r.addr+"/a:v1"); err != nil {
+		t.Errorf("the right platform should work: %v", err)
+	}
+}

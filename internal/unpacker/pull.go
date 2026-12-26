@@ -364,6 +364,10 @@ func pullWithOras(ctx context.Context, cfg *Config, tmpDir string) (string, erro
 		return "", fmt.Errorf("%s: %w", reason, errUseCraneFallback)
 	}
 
+	if cfg.Platform != "" {
+		log.Printf("warning: %s is an artifact, not an image: --platform %s has no meaning for it", cfg.Image, cfg.Platform)
+	}
+
 	if err := os.WriteFile(filepath.Join(cfg.OutputDir, "manifest.json"), manifestBytes, 0644); err != nil {
 		return "", fmt.Errorf("write manifest.json: %w", err)
 	}
@@ -535,6 +539,11 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 	}); err != nil {
 		return "", err
 	}
+	if cfg.Platform != "" {
+		if err := checkPlatform(img, cfg.Platform); err != nil {
+			return "", err
+		}
+	}
 	for _, desc := range manifest.Layers {
 		if err := budget.charge(ocispec.Descriptor{
 			Digest: digest.Digest(desc.Digest.String()),
@@ -565,6 +574,30 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 		return "", err
 	}
 	return servedDigest.String(), nil
+}
+
+// checkPlatform holds an image to --platform by what its own config says.
+// crane applies the option only when it picks from an index, and the registry
+// decides whether there is one.
+func checkPlatform(img v1.Image, platform string) error {
+	want, err := v1.ParsePlatform(platform)
+	if err != nil {
+		return fmt.Errorf("parse --platform %q: %w", platform, err)
+	}
+	config, err := img.ConfigFile()
+	if err != nil {
+		return fmt.Errorf("read image config: %w", err)
+	}
+	if config.OS == "" && config.Architecture == "" {
+		log.Printf("warning: the image does not say which platform it is for: --platform %s could not be checked", platform)
+		return nil
+	}
+	// Most configs leave the variant out even when the index entry has it.
+	if config.OS != want.OS || config.Architecture != want.Architecture ||
+		(want.Variant != "" && config.Variant != "" && config.Variant != want.Variant) {
+		return fmt.Errorf("the registry returned an image for %s/%s, not for --platform %s", config.OS, config.Architecture, platform)
+	}
+	return nil
 }
 
 // ociImage wraps a v1.Image so its manifest always declares OCI media types
