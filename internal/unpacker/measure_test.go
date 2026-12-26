@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 // The meter mirrors how umoci treats links and whiteouts. Hold it to that:
@@ -255,4 +256,35 @@ func TestImageMeter_RemembersABoundedAmount(t *testing.T) {
 		runtime.KeepAlive(m)
 		runtime.KeepAlive(&buf)
 	})
+}
+
+// Ask the file system itself which names it takes for the same.
+func TestSpelling_CoversWhatThisFileSystemFolds(t *testing.T) {
+	dir := t.TempDir()
+	if ignores, err := dirIgnoresCase(dir); err != nil || !ignores {
+		t.Skipf("this file system tells names apart (%v)", err)
+	}
+	collisions := 0
+	for r := rune(0x80); r < 0x1F000; r++ {
+		if !unicode.In(r, unicode.Lu, unicode.Ll, unicode.Lt, unicode.M, unicode.Nl, unicode.So) {
+			continue
+		}
+		name := "x" + string(r)
+		p := filepath.Join(dir, name)
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err == nil {
+			f.WriteString(name) //nolint:errcheck // read back below
+			f.Close()
+			continue
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		collisions++
+		other, _ := os.ReadFile(p)
+		if (spelling{}).child(name) != (spelling{}).child(string(other)) {
+			t.Errorf("%+q and %+q are one file here, and two to the meter", name, other)
+		}
+	}
+	t.Logf("%d names collided", collisions)
 }

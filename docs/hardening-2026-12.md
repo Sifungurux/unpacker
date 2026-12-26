@@ -569,3 +569,10 @@ reviewer held 323 MiB with a 385 KiB blob. While fixing it a second way turned u
 `archive/tar` is a piece of its whole extended header, so 60 short ones kept 52 MiB alive. What is
 remembered is now limited to 256 MiB, and targets are copied out.
 Test: `TestImageMeter_RemembersABoundedAmount`.
+
+## F44: Cherokee letters got past the case check · Medium · closed (gap in F40)
+
+Unicode's full case folding leaves them alone, a Mac's file system does not, so a link could again be
+reached under a name the measuring did not know: 50,751 entries under a limit worth 1,000.
+Test: `TestSpelling_CoversWhatThisFileSystemFolds` creates every letter and symbol that has a chance
+of colliding and compares with what the file system does. It skips where case matters.

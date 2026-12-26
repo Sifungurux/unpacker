@@ -339,7 +339,15 @@ func (s spelling) child(name string) spelling {
 		}
 		return r
 	}, name)
-	name = norm.NFD.String(cases.Fold().String(norm.NFD.String(name)))
+	// Fold leaves Cherokee as it is, in which a file system does ignore case.
+	// So does SimpleFold with the letters that fold to two, hence both.
+	name = strings.Map(func(r rune) rune {
+		least := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			least = min(least, f)
+		}
+		return least
+	}, norm.NFD.String(cases.Fold().String(norm.NFD.String(name))))
 	return sha256.Sum256(append(s[:], name...))
 }
 
