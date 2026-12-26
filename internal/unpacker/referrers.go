@@ -70,6 +70,10 @@ func FetchReferrers(ctx context.Context, cfg *Config, subjectDigest string) (*Re
 		return nil, err
 	}
 
+	// One page per allowed referrer is already generous. This catches a registry
+	// that pages forever without adding anything new to count.
+	repo.ReferrerListMaxPages = cfg.maxReferrers()
+
 	var descs []ocispec.Descriptor
 	seen := map[digest.Digest]bool{} // pages may overlap; one directory per digest
 	err = repo.Referrers(ctx, ocispec.Descriptor{Digest: subject}, "", func(refs []ocispec.Descriptor) error {
@@ -91,6 +95,8 @@ func FetchReferrers(ctx context.Context, cfg *Config, subjectDigest string) (*Re
 	case errors.Is(err, errdef.ErrUnsupported):
 		log.Printf("registry does not support the referrers API — no referrers fetched for %s", subjectDigest)
 		return result, WriteResult(cfg, result)
+	case errors.Is(err, errdef.ErrTooManyPages):
+		return nil, limitErrorf("referrers listing for %s never ended: %v (--max-referrers)", subjectDigest, err)
 	case err != nil:
 		return nil, fmt.Errorf("query referrers for %s: %w", subjectDigest, err)
 	case len(descs) == 0:

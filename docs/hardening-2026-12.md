@@ -115,8 +115,9 @@ than only on the crane path. The README says so.
 **What.** `--max-referrers` was checked after every page had been collected. A registry that always
 sends another `Link` header kept unpacker fetching and growing memory.
 
-**Change.** The cap is checked on each page, and duplicate digests are dropped. Endless *empty* pages
-are bounded by `--timeout` only. The code landed in the F3 commit, which touched the same function.
+**Change.** The cap is checked on each page, and duplicate digests are dropped. Pages are capped as
+well, because pages that are empty or repeat a digest add nothing to count (from the automated commit
+review; two more cases in the same test, 51 pages before). The code landed in the F3 commit, which touched the same function.
 This commit adds the test.
 
 **Before.** `TestFetchReferrers_EndlessPagingHitsTheCap` followed 51 pages with a cap of 3.
@@ -139,8 +140,10 @@ requests. `TestDownloadBudget_RejectsNegativeSize`: a 100-byte budget grew to 1 
 `TestPull_CraneRejectsOversizedConfig` got past the budget.
 **After.** All pass.
 
-**Residual, Low.** When crane handles an image it fetches the manifest again, and its 100 MiB cap
-applies to that second response. That is bounded, but not by our flag.
+**Follow-up.** The automated commit review pointed out that crane fetches the manifest again and
+could be answered differently. crane's transport now applies the same limit to every manifest
+response, with or without a declared length. `TestPull_CraneManifestIsBounded` read all 64 MiB before
+and passes after.
 
 ## F19: credentials sent over transports nobody agreed to · High · closed (found here)
 

@@ -85,3 +85,40 @@ func TestPull_CraneRejectsOversizedConfig(t *testing.T) {
 		t.Errorf("error = %v, want a limit error for a 100 MiB image config", err)
 	}
 }
+
+// The registry can answer the second client differently from the first, so the
+// manifest limit has to hold on the crane path by itself. Without a declared
+// length there is nothing to refuse up front, only a body to stop reading.
+func TestPull_CraneManifestIsBounded(t *testing.T) {
+	const total = 64 << 20
+	for _, declared := range []bool{true, false} {
+		t.Run(fmt.Sprintf("declared=%v", declared), func(t *testing.T) {
+			var sent atomic.Int64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !strings.Contains(r.URL.Path, "/manifests/") {
+					return
+				}
+				w.Header().Set("Content-Type", ocispec.MediaTypeImageManifest)
+				if declared {
+					w.Header().Set("Content-Length", fmt.Sprint(total))
+				}
+				chunk := make([]byte, 64<<10)
+				for i := 0; i < total; i += len(chunk) {
+					n, err := w.Write(chunk)
+					sent.Add(int64(n))
+					if err != nil {
+						return
+					}
+				}
+			}))
+			defer srv.Close()
+			cfg, _ := orasTestConfig(t, srv.Listener.Addr().String()+"/test/x:v1")
+			if _, err := pullWithCrane(context.Background(), cfg); !errors.Is(err, ErrLimit) {
+				t.Errorf("error = %v, want a limit error", err)
+			}
+			if got := sent.Load(); got > total/2 {
+				t.Errorf("read %d of %d bytes", got, total)
+			}
+		})
+	}
+}

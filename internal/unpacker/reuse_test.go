@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/registry"
@@ -117,28 +118,39 @@ func TestPull_RepeatedLayerIsFetchedOnce(t *testing.T) {
 }
 
 // A registry that never stops paging must hit the cap, not run until memory
-// or the timeout gives out.
+// or the timeout gives out. Pages that repeat a digest or hold nothing add no
+// referrer to count, so the pages themselves are capped too.
 func TestFetchReferrers_EndlessPagingHitsTheCap(t *testing.T) {
-	var pages int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		pages++
-		if pages > 50 {
-			http.Error(w, "enough", http.StatusTeapot)
-			return
-		}
-		w.Header().Set("Content-Type", ocispec.MediaTypeImageIndex)
-		w.Header().Set("Link", fmt.Sprintf(`<%s?page=%d>; rel="next"`, r.URL.Path, pages))
-		fmt.Fprintf(w, `{"schemaVersion":2,"mediaType":%q,"manifests":[{"mediaType":%q,"digest":%q,"size":2}]}`,
-			ocispec.MediaTypeImageIndex, ocispec.MediaTypeImageManifest, digest.FromString(fmt.Sprint(pages)))
-	}))
-	defer srv.Close()
-	cfg, _ := orasTestConfig(t, srv.Listener.Addr().String()+"/test/paging:v1")
-	cfg.MaxReferrers = 3
-	_, err := FetchReferrers(context.Background(), cfg, digest.FromString("subject").String())
-	if !errors.Is(err, ErrLimit) {
-		t.Errorf("error = %v after %d pages, want the --max-referrers limit", err, pages)
+	entry := func(seed string) string {
+		return fmt.Sprintf(`{"mediaType":%q,"digest":%q,"size":2}`, ocispec.MediaTypeImageManifest, digest.FromString(seed))
 	}
-	if pages > 5 {
-		t.Errorf("fetched %d pages past a cap of 3 referrers", pages)
+	for name, page := range map[string]func(int) string{
+		"new digests":     func(n int) string { return entry(fmt.Sprint(n)) },
+		"the same digest": func(int) string { return entry("same") },
+		"empty pages":     func(int) string { return "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var pages int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				pages++
+				if pages > 50 {
+					http.Error(w, "enough", http.StatusTeapot)
+					return
+				}
+				w.Header().Set("Content-Type", ocispec.MediaTypeImageIndex)
+				w.Header().Set("Link", fmt.Sprintf(`<%s?page=%d>; rel="next"`, r.URL.Path, pages))
+				fmt.Fprintf(w, `{"schemaVersion":2,"mediaType":%q,"manifests":[%s]}`, ocispec.MediaTypeImageIndex, page(pages))
+			}))
+			defer srv.Close()
+			cfg, _ := orasTestConfig(t, srv.Listener.Addr().String()+"/test/paging:v1")
+			cfg.MaxReferrers = 3
+			_, err := FetchReferrers(context.Background(), cfg, digest.FromString("subject").String())
+			if !errors.Is(err, ErrLimit) || !strings.Contains(err.Error(), "--max-referrers") {
+				t.Errorf("error = %v after %d pages, want the --max-referrers limit", err, pages)
+			}
+			if pages > 5 {
+				t.Errorf("fetched %d pages past a cap of 3 referrers", pages)
+			}
+		})
 	}
 }

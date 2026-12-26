@@ -382,6 +382,46 @@ func (h httpsOnly) RoundTrip(r *http.Request) (*http.Response, error) {
 	return h.next.RoundTrip(r)
 }
 
+// manifestLimit applies --max-manifest-bytes to crane, which reads manifests of
+// up to 100 MiB into memory before unpacker sees any of them.
+type manifestLimit struct {
+	next http.RoundTripper
+	max  int64
+}
+
+func (m manifestLimit) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := m.next.RoundTrip(r)
+	if err != nil || !strings.Contains(r.URL.Path, "/manifests/") {
+		return resp, err
+	}
+	if resp.ContentLength > m.max {
+		resp.Body.Close()
+		return nil, m.exceeded()
+	}
+	resp.Body = &limitedBody{ReadCloser: resp.Body, remaining: m.max, exceeded: m.exceeded}
+	return resp, nil
+}
+
+func (m manifestLimit) exceeded() error {
+	return limitErrorf("registry sent a manifest over the limit of %d bytes (--max-manifest-bytes)", m.max)
+}
+
+// limitedBody fails once more than remaining bytes have been read, where
+// io.LimitReader would report a clean end of file.
+type limitedBody struct {
+	io.ReadCloser
+	remaining int64
+	exceeded  func() error
+}
+
+func (b *limitedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if b.remaining -= int64(n); b.remaining < 0 {
+		return 0, b.exceeded()
+	}
+	return n, err
+}
+
 func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 	tmpDir := filepath.Join(cfg.OutputDir, "tmp")
 
@@ -423,7 +463,7 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 		}
 		opts = append(opts, crane.WithAuth(authn.FromConfig(*auth)))
 	}
-	opts = append(opts, crane.WithTransport(transport))
+	opts = append(opts, crane.WithTransport(manifestLimit{transport, cfg.Limits.withDefaults().MaxManifestBytes}))
 
 	img, err := crane.Pull(cfg.Image, opts...)
 	if err != nil {
