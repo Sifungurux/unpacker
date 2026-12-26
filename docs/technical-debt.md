@@ -2,7 +2,8 @@
 
 **Surveyed:** 2026-08-17 (D1–D12) · re-surveyed 2026-09-03 (D13–D19)
 **Commit:** `1dfa1d6` (v0.9.0) · ~4,400 lines Go including tests, plus a 427-line integration script
-**Status:** D1–D12: ten done, D7 open by design, D11 needs a decision. D13–D19 are open.
+**Status:** open: D7 and D18 by design, D16 (signing not yet exercised), D17 (needs a decision). See
+`hardening-2026-12.md` for the December 2026 pass.
 
 The second survey folds in what the 2026-08-31 supply-chain review left unfixed after v0.8.0
 and v0.9.0 shipped, plus two items from that work that neither review covers.
@@ -567,8 +568,7 @@ Four small leftovers in unpacker, from the 2026-08-31 review's P3. Do them as se
 
 - **D7** — the routing redesign. Open by design; partly mitigated by D6. Do it only with the
   integration suite green in CI, which is D13.
-- **D11** — the module path (`Sifungurux` vs `Sifungurux`). Still blocked on your decision, not
-  on work. It is the reason `go install ...@latest` cannot resolve.
+- ~~**D11** — the module path.~~ Done (`ebbf269`), see its entry above.
 
 **Open from the second survey**
 
@@ -591,5 +591,5 @@ Four small leftovers in unpacker, from the 2026-08-31 review's P3. Do them as se
 2. **D16** — sign the releases. Mostly workflow work, no code risk, and the credibility argument
    writes itself now that v0.9.0 verifies signatures.
 4. **D18** — gather registry evidence, then either tighten or close it.
-7. **D11**, **D17** — both need a decision from you more than they need work.
+5. **D17** — needs a decision from you more than it needs work.
 6. **D7** — last, and only with CI green.

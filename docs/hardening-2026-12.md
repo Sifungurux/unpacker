@@ -286,3 +286,11 @@ The SBOM that D16 also mentions was not in the driver's scope and is not done.
 
 The `Dockerfile` base images, and the images the integration script runs, were tags that can move.
 They are pinned by digest. Checked by building the image and running all three suites.
+
+## F10: documentation drift · Low, (b) Medium · closed
+
+All seven items fixed. (b), the umoci checksum, now says the hashes are pinned and why taking them from
+the release would let it vouch for itself. Also corrected: the documented `cosign sign` flag is
+refused unless `COSIGN_EXPERIMENTAL=1` is set, in the README and in unpacker's own error message; and
+the README said a referrer failure leaves `image/` populated, which stopped being true in v0.9.0.
+Checked by re-reading each cited line and by grepping for the old claims.

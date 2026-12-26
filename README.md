@@ -42,7 +42,15 @@ Options:
 
 ### Authentication
 
-Credentials come from `--config <dockerconfig.json>` or the `UNPACKER_USERNAME` / `UNPACKER_PASSWORD` environment variables. The unprefixed `USERNAME` / `PASSWORD` still work but warn: Windows sets `USERNAME` for every login session and many CI images export both, so unpacker could otherwise pick up an unrelated value and send it to a registry.
+Resolved in this order:
+
+1. `--public`: no credentials
+2. `--config <dockerconfig.json>`: standard Docker auth format, credential helpers included
+3. `UNPACKER_USERNAME` and `UNPACKER_PASSWORD`
+4. `USERNAME` and `PASSWORD`: deprecated, with a warning
+5. none of these: the run is refused
+
+The unprefixed `USERNAME` / `PASSWORD` still work but warn: Windows sets `USERNAME` for every login session and many CI images export both, so unpacker could otherwise pick up an unrelated value and send it to a registry.
 
 `--insecure` means two different things depending on which path the manifest routes to: plain HTTP (no TLS at all) on the oras path, and unverified TLS on the crane path. Credentials, from the environment or from `--config`, are **refused over both** — `--insecure` alone will not send a password to a registry that has not proved who it is. Add `--insecure-allow-credentials` when the target really is your own test registry. The same goes for localhost and private-range registries served over plain HTTP, even without `--insecure`. They are scoped to the registry parsed out of the reference, so they are never offered to another host.
 
@@ -125,8 +133,8 @@ unpacker --config ~/.docker/config.json --output-dir ./output myregistry.example
 
 Pull from a private registry using environment variables:
 ```bash
-export USERNAME=myuser
-export PASSWORD=mypassword
+export UNPACKER_USERNAME=myuser
+export UNPACKER_PASSWORD=mypassword
 unpacker --output-dir ./output myregistry.example.com/myimage:latest
 ```
 
@@ -168,15 +176,6 @@ when a pull starts and `image/` is replaced when it succeeds, so one output
 directory per repository can be reused safely. Do not point `--output-dir` at a
 directory where those names hold something else.
 
-## Auth
-
-Authentication is resolved in this order:
-
-1. `--public` flag — no credentials, plain pull
-2. `--config` flag — path to a `dockerconfig.json` (standard Docker auth format)
-3. `USERNAME` + `PASSWORD` environment variables — basic auth
-4. None of the above — error exit
-
 ## How It Works
 
 ### Pull
@@ -189,15 +188,15 @@ When `--insecure` is set, plain-HTTP registries are allowed at this stage (`Plai
 
 **Stage 2 — go-containerregistry / crane (Docker images)**
 
-If Stage 1 detects a Docker manifest type (`application/vnd.docker.*`), it returns early and crane handles the pull. Crane writes a fully-tagged OCI image layout to `tmp/` so umoci can unpack it. The `--insecure` flag enables `InsecureSkipVerify` on the crane transport for self-signed certificates.
+If Stage 1 finds a container image (a Docker manifest, an OCI image index, or an OCI manifest with an image config), it returns early and crane handles the pull. Crane writes a fully-tagged OCI image layout to `tmp/` so umoci can unpack it. The `--insecure` flag enables `InsecureSkipVerify` on the crane transport for self-signed certificates.
 
 ### Unpack
 
-Reads `manifest.json` to determine the mediaType of the first layer, then selects one of three paths:
+Reads `manifest.json`, collects **every** layer whose media type matches `--mediatype`, then selects one of three paths:
 
 | Path | Condition | Tool |
 |---|---|---|
-| Tar extraction | mediaType matches allowed list and a tar blob is on disk | stdlib `archive/tar` |
+| Tar extraction | at least one layer matches and its blob is on disk; all matching layers are extracted in order | stdlib `archive/tar` |
 | OCI image unpack | OCI layout present (`blobs/sha256/` directory) | `umoci` binary |
 | File copy | Plain files, no tar or blobs detected | stdlib `io.Copy` |
 
@@ -207,7 +206,7 @@ Reads `manifest.json` to determine the mediaType of the first layer, then select
 - `umoci` — must be on `$PATH` for Docker image unpacking. Not required for OCI artifact extraction or file copy. Install from [GitHub releases](https://github.com/opencontainers/umoci/releases).
 
 ### Build
-- Go 1.25+
+- Go 1.26.12+
 - Docker (for container image builds)
 
 ## Building
@@ -225,19 +224,33 @@ docker build -t unpacker:latest .
 ```
 
 The Dockerfile uses a two-stage build:
-- **Builder**: `golang:1.25-alpine` — compiles a static binary
-- **Runtime**: `alpine:3.21` — downloads and SHA-256 verifies umoci from its GitHub release, runs as non-root user `unpacker`
+- **Builder**: `golang:1.26.12-alpine` — compiles a static binary
+- **Runtime**: `alpine:3.22` — downloads and SHA-256 verifies umoci from its GitHub release, runs as non-root user `unpacker`
 
-The umoci checksum is verified against the release's own `umoci.sha256sum` file. To upgrade umoci, change `UMOCI_VERSION` in the Dockerfile — no separate hash update needed.
+Both base images are pinned by digest, and the umoci hashes are pinned in the Dockerfile, one per architecture. They are **not** read from the `umoci.sha256sum` file in the umoci release: whoever could replace the binary there could replace the sum beside it, and a compromised release would verify against itself. To upgrade umoci, change `UMOCI_VERSION` and both hashes, taking them from the sum file after checking its PGP signature. The same hash is in `.github/workflows/ci.yml`.
 
 ### Releasing
 
-Pushing a tag matching `v*` (e.g. `v0.2.0`) triggers `.github/workflows/release.yml`, which runs the test suite and then [goreleaser](https://goreleaser.com) (config in `.goreleaser.yaml`) to build binaries for linux/darwin, amd64/arm64, and publish them as a GitHub Release with checksums and a changelog. `unpacker --version` reports the tag it was built from.
+Pushing a tag matching `v*` (e.g. `v0.2.0`) triggers `.github/workflows/release.yml`, which runs the test suite and then [goreleaser](https://goreleaser.com) (config in `.goreleaser.yaml`) to build binaries for linux/darwin, amd64/arm64, and publish them as a GitHub Release with a changelog and signed checksums. `unpacker --version` reports the tag it was built from.
 
 To dry-run the release build locally:
 
 ```bash
 goreleaser release --snapshot --clean
+```
+
+Running the `release` workflow by hand rehearses the build, the signature and its verification without publishing anything.
+
+### Verifying a download
+
+Releases after v0.9.1 carry `checksums.txt.sigstore.json`, a keyless [cosign](https://github.com/sigstore/cosign) signature by this repository's release workflow:
+
+```bash
+cosign verify-blob checksums.txt \
+  --bundle checksums.txt.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/Sifungurux/unpacker/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum --check --ignore-missing checksums.txt
 ```
 
 ## Testing
@@ -306,11 +319,15 @@ SUITES=contract ./scripts/test-integration.sh         # one suite, and fail if i
 
 ```
 unpacker/
-├── cmd/unpacker/main.go          Cobra CLI entry point
+├── cmd/unpacker/main.go          Cobra CLI entry point, stages, result.json
 ├── internal/unpacker/
 │   ├── auth.go                   Credential resolution
-│   ├── pull.go                   Pull logic (oras + crane fallback)
-│   └── unpack.go                 Unpack logic (tar / umoci / copy) + Config struct
+│   ├── keychain.go               Reads --config without touching DOCKER_CONFIG
+│   ├── pull.go                   Pull logic (oras + crane fallback), download limits
+│   ├── referrers.go              Referrers API, result.json format
+│   ├── verify.go                 cosign verification
+│   ├── unpack.go                 Unpack logic (tar / umoci / copy), Config, limits
+│   └── exit.go                   Exit codes
 ├── scripts/
 │   └── test-integration.sh       Integration test suite
 ├── Dockerfile
@@ -327,9 +344,9 @@ signature means no `image/` directory is ever published.
 
 Requesting verification implies `--with-referrers`: the signature *is* a
 referrer, so it has to be fetched, and the bundle a run was accepted on is kept
-next to the artifact it vouches for. Referrers are now also fetched **before**
-the unpack rather than after it, so a referrer that fails its subject check now
-fails the run before `image/` is published rather than after.
+next to the artifact it vouches for. Referrers are fetched **before**
+the unpack, so one that fails its subject check fails the run before `image/` is
+published.
 
 ```bash
 # public Sigstore, keyless
@@ -351,7 +368,8 @@ unpacker --verify-cosign-key ./cosign.pub -o ./out registry.corp/app:v1
 ```
 
 Signatures are discovered **through the OCI 1.1 referrers API only** — what
-`cosign sign --registry-referrers-mode oci-1-1` attaches. Where a registry has
+`cosign sign --registry-referrers-mode oci-1-1` attaches. cosign refuses that mode
+unless `COSIGN_EXPERIMENTAL=1` is set. Where a registry has
 no referrers API, oras reads the OCI 1.1 fallback tag, so that case works too.
 
 Two things are deliberately not consulted, and both fail closed rather than

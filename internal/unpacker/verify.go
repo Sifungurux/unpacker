@@ -290,7 +290,7 @@ func verifyBundles(cfg *Config, trust *Trust, resolvedDigest string, result *Res
 	paths := bundlePaths(cfg, result)
 	if len(paths) == 0 {
 		return fmt.Errorf("%w: no %s referrer attached to %s: nothing to verify "+
-			"(cosign's default tag scheme is not consulted — sign with --registry-referrers-mode oci-1-1)",
+			"(cosign's default tag scheme is not consulted — sign with COSIGN_EXPERIMENTAL=1 and --registry-referrers-mode oci-1-1)",
 			ErrVerification, CosignBundleArtifactType, resolvedDigest)
 	}
 

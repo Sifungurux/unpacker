@@ -13,16 +13,16 @@ unpacker -o <output-dir> -m <mediatype> -c <dockerconfig.json> IMAGE
 unpacker --public --output-dir ./output ghcr.io/stefanprodan/charts/podinfo:6.7.1
 ```
 
-Flags: `-o/--output-dir`, `-m/--mediatype` (repeatable, default flux+helm), `-c/--config`, `-p/--public`, `-k/--insecure`, `--max-total-bytes` (1GiB), `--max-file-bytes` (512MiB), `--max-entries` (100k), `--with-referrers`, `--insecure-allow-credentials`.
+Flags: `-o/--output-dir`, `-m/--mediatype` (repeatable, default flux+helm), `-c/--config`, `-p/--public`, `-k/--insecure`, `--insecure-allow-credentials`, `--platform`, `--timeout` (10m), `--with-referrers`. Limits: `--max-total-bytes` (1GiB), `--max-file-bytes` (512MiB), `--max-entries` (100k), `--max-image-bytes` (10GiB), `--max-manifest-bytes` (4MiB), `--max-referrers` (100). Verification: `--verify-cosign-identity`, `--verify-cosign-oidc-issuer`, `--verify-cosign-key`, `--verify-trusted-root`, `--verify-tuf-mirror`, `--verify-tuf-root`.
 
 ## Testing
 
 ```bash
 go test ./...                   # unit tests, in-process registry, no external deps
-./scripts/test-integration.sh   # two suites; each skips if its prerequisites are missing
+./scripts/test-integration.sh   # three suites; each skips if its prerequisites are missing
 ```
 
-`test-integration.sh` uses whichever of docker/podman answers `info` (force with `ENGINE=`). Its container suite runs against the **built image**, so rebuild before running it or you are testing the previous binary: `podman build -t unpacker:dev .`. The media-type suite needs `go`, `flux`, `helm`, `umoci`, `curl` and no daemon.
+`test-integration.sh` uses whichever of docker/podman answers `info` (force with `ENGINE=`). Its container suite runs against the **built image**, so rebuild before running it or you are testing the previous binary: `podman build -t unpacker:dev .`. The media-type suite needs `go`, `flux`, `helm`, `umoci`, `curl` and no daemon. The contract suite (`SUITES=contract`) also needs `cosign`, `oras`, `jq` and an engine; it builds from source and is the regression gate for exit codes, `result.json`, the verification gate and output reuse.
 
 **After merging a PR, check out the target branch, pull, and run the tests there** — then report the result. A branch that was green on its own can still break `main`: something else landed in between, the rebase resolved differently, or the image the integration suite tests was never rebuilt. Run the integration suite too when the change touches pull or unpack behavior.
 
