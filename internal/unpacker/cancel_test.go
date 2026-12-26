@@ -49,12 +49,11 @@ func TestUnpack_StopsWhenCancelled(t *testing.T) {
 	}
 }
 
-func TestVerify_StopsWhenCancelled(t *testing.T) {
+func TestResolveTrust_StopsWhenCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	cfg := &Config{OutputDir: t.TempDir(), Verify: VerifyConfig{
-		CosignIdentity: ".*", CosignOIDCIssuer: "x", TUFMirror: "http://127.0.0.1:1"}}
-	if _, err := Verify(ctx, cfg, realCosignSubject, &Result{}); !errors.Is(err, context.Canceled) {
+	v := VerifyConfig{CosignIdentity: ".*", CosignOIDCIssuer: "x", TUFMirror: "http://127.0.0.1:1"}
+	if _, err := ResolveTrust(ctx, v); !errors.Is(err, context.Canceled) {
 		t.Errorf("error = %v, want context.Canceled", err)
 	}
 }

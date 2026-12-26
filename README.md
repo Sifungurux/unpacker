@@ -91,7 +91,7 @@ unpacker --public --with-referrers --output-dir ./output ghcr.io/myorg/app:v1
 }
 ```
 
-Registries that predate OCI 1.1 are **a no-op, not a failure**: unpacker logs that nothing was found and still writes `result.json` with an empty list, so a consumer can tell "asked and found none" apart from "never asked". A referrer that *is* advertised but cannot be fetched or fails digest verification **is** fatal — the command exits non-zero after the main artifact has already been unpacked, so treat a non-zero exit with `image/` populated as "the artifact is there, its attachments are not". Artifact types and title annotations come from the registry, so both are reduced to a single safe path element before anything is written.
+Registries that predate OCI 1.1 are **a no-op, not a failure**: unpacker logs that nothing was found and still writes `result.json` with an empty list, so a consumer can tell "asked and found none" apart from "never asked". A referrer that *is* advertised but cannot be fetched or fails digest verification **is** fatal, and no `image/` is published. Artifact types and title annotations come from the registry, so both are reduced to a single safe path element before anything is written.
 
 For the crane fallback path the subject is the digest **as the registry served it**, not the digest of the media-type-normalised manifest written to the OCI layout — referrers hang off the former.
 
@@ -390,11 +390,21 @@ A scheduled run can branch on why it failed without parsing stderr.
 | 6 | `--timeout` ran out |
 
 `result.json` is written on **every** terminating path, failures included, with
-an `error` object naming the stage (`pull`, `referrers`, `verify`, `unpack`)
-and the message. Its absence on a successful run is the only difference in
-shape. Without this a failed run left the previous run's file in place, and a
-consumer reading the file rather than the exit code read a failure as the last
-success.
+an `error` object naming the stage and the message. A run without an `error`
+succeeded, and its `image/` matches the recorded digest.
+
+| Stage | What stopped the run |
+|---|---|
+| `config` | contradictory flags or missing credentials, before any request |
+| `pull`, `referrers`, `unpack` | that step |
+| `verify` | trust material that could not be loaded, or a refused signature |
+| `result` | the final record could not be written |
+| `incomplete` | the run was killed, crashed, or is still going |
+
+A run that fails after it has started pulling removes `image/`, so a refused
+artifact is never found beside an earlier one's output. A run stopped before
+that leaves `image/` as it was. A usage error, such as an unknown flag, writes
+no `result.json`.
 
 ## Timeout and signals
 

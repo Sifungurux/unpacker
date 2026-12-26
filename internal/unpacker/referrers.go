@@ -16,7 +16,7 @@ import (
 	"oras.land/oras-go/v2/errdef"
 )
 
-// Result is written to <output-dir>/result.json when referrers are requested.
+// Result is written to <output-dir>/result.json by every run.
 type Result struct {
 	Image     string     `json:"image"`
 	Digest    string     `json:"digest"`
@@ -34,7 +34,7 @@ type Result struct {
 // ResultError names which stage failed, so a consumer can tell a registry
 // problem from a refused signature without parsing the message.
 type ResultError struct {
-	Stage   string `json:"stage"` // "pull", "unpack" or "verify"
+	Stage   string `json:"stage"` // "config", "pull", "referrers", "verify", "unpack", "result" or "incomplete"
 	Message string `json:"message"`
 }
 
@@ -51,8 +51,8 @@ type Referrer struct {
 }
 
 // FetchReferrers queries the OCI 1.1 referrers API for subjectDigest and
-// downloads every attached artifact to <output-dir>/referrers/<type>/<digest>/,
-// then writes <output-dir>/result.json.
+// downloads every attached artifact to <output-dir>/referrers/<type>/<digest>/.
+// On failure the result still lists what was written before it.
 //
 // Registries that predate OCI 1.1 are a no-op, not a failure: oras falls back
 // to the referrers tag schema, and when that is absent too the answer is simply
@@ -94,14 +94,14 @@ func FetchReferrers(ctx context.Context, cfg *Config, subjectDigest string) (*Re
 	switch {
 	case errors.Is(err, errdef.ErrUnsupported):
 		log.Printf("registry does not support the referrers API — no referrers fetched for %s", subjectDigest)
-		return result, WriteResult(cfg, result)
+		return result, nil
 	case errors.Is(err, errdef.ErrTooManyPages):
 		return nil, limitErrorf("referrers listing for %s never ended: %v (--max-referrers)", subjectDigest, err)
 	case err != nil:
 		return nil, fmt.Errorf("query referrers for %s: %w", subjectDigest, err)
 	case len(descs) == 0:
 		log.Printf("no referrers found for %s (the registry may not implement the referrers API)", subjectDigest)
-		return result, WriteResult(cfg, result)
+		return result, nil
 	}
 
 	// Shared with the pull phase in spirit but not in state: referrers are a
@@ -113,14 +113,8 @@ func FetchReferrers(ctx context.Context, cfg *Config, subjectDigest string) (*Re
 	for _, desc := range descs {
 		ref, err := downloadReferrer(ctx, repo, desc, baseDir, subject, budget)
 		if err != nil {
-			// Referrers are fetched after Unpack has already published
-			// image/, so returning here without a result.json would leave a
-			// complete-looking tree next to the *previous* run's result.
-			// Record what did land, then fail.
-			if writeErr := WriteResult(cfg, result); writeErr != nil {
-				return nil, fmt.Errorf("%w (and writing result.json failed: %v)", err, writeErr)
-			}
-			return nil, err
+			// What did land goes back with the error, for the record.
+			return result, err
 		}
 		if ref.Digest == "" {
 			continue // skipped: see downloadReferrer
@@ -129,7 +123,7 @@ func FetchReferrers(ctx context.Context, cfg *Config, subjectDigest string) (*Re
 		result.Referrers = append(result.Referrers, ref)
 	}
 
-	return result, WriteResult(cfg, result)
+	return result, nil
 }
 
 // downloadReferrer writes one referrer's manifest and its layer blobs under
@@ -225,15 +219,23 @@ func downloadReferrer(ctx context.Context, repo content.Fetcher, desc ocispec.De
 	return ref, nil
 }
 
-// WriteResult writes result.json to the output dir. It is written on every
-// run, not only with --with-referrers, so the resolved digest is always
-// recorded for whatever consumes the output.
+// WriteResult writes result.json to the output dir, creating it if needed. It
+// is written on every run, not only with --with-referrers, so the resolved
+// digest is always recorded for whatever consumes the output. The file is
+// replaced by rename, so a reader never sees half of one.
 func WriteResult(cfg *Config, result *Result) error {
 	data, err := json.MarshalIndent(result, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode result.json: %w", err)
 	}
-	return os.WriteFile(filepath.Join(cfg.OutputDir, "result.json"), append(data, '\n'), 0644)
+	if err := os.MkdirAll(cfg.OutputDir, 0755); err != nil {
+		return fmt.Errorf("create output dir: %w", err)
+	}
+	path := filepath.Join(cfg.OutputDir, "result.json")
+	if err := os.WriteFile(path+".tmp", append(data, '\n'), 0644); err != nil {
+		return err
+	}
+	return os.Rename(path+".tmp", path)
 }
 
 // typeDirName turns an artifact type into one directory name. The value comes

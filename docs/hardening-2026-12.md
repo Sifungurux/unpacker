@@ -174,3 +174,37 @@ went out anonymously, so `--with-referrers` and every `--verify-*` run failed. I
 
 **Before.** `TestFetchReferrers_UsesConfigFileCredentials`: `basic credential not found`.
 **After.** Passes. `TestCredentials_UnrelatedConfigIsNotRefused` guards against over-refusing.
+
+## F16: a refused run left the previous `image/` in place · Medium · closed (found here)
+
+**What.** In a reused directory, a run refused with exit 4 recorded the refused digest next to the
+`image/` of whatever ran before. The gate held for a fresh directory only.
+**Change.** Once a run has started pulling, any failure removes `image/`. A run stopped by bad flags,
+credentials or trust material never started, so it leaves `image/` alone.
+**Before / after.** `TestRun_RefusedSignatureRemovesEarlierImage` and contract check 9 failed, now pass.
+
+## F17: a killed run read as a success · Medium · closed (found here)
+
+**What.** `result.json` was written without an error after the pull and again after verification, and
+the previous run's file stood until then. A run that was killed or panicked left a file that said all
+was well.
+**Change.** Each run first writes `error.stage: "incomplete"`, and the success record is written last,
+after `image/`. The file is replaced by rename.
+**Before / after.** `TestRun_UnfinishedRunDoesNotReadAsSuccess` read the old run's record, now passes.
+**Test changed, not weakened.** Two `FetchReferrers` tests expected that function to write
+`result.json` itself, which was this bug. They now write it with `WriteResult` and assert the same content.
+
+## F5: trust material resolved after the download · Medium · closed
+
+**What.** As reviewed. Also, a run refused for bad flags or missing credentials wrote no `result.json`,
+and a run that failed before verifying had no `verification` object, which is documented to mean that
+nobody asked for verification.
+**Change.** `ResolveTrust` loads the key, trusted root or TUF material and compiles the policy before
+the first registry request. `Verify` takes the result. Precedence and `observerOptions` are unchanged.
+New stage `config`. A verification record is present whenever verification was requested.
+**Before.** `TestRun_PreflightFailures`: 3 requests before refusing a bad key, trusted root or regex,
+and no `result.json` for the config cases. **After.** All pass with zero requests.
+
+F16, F17 and F5 share one commit because they rewrite the same block of `main.go`.
+**Not covered:** errors cobra raises itself (an unknown flag, no image argument) write no
+`result.json`, because the output directory is not known yet.
