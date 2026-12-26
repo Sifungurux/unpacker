@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/klauspost/compress/zstd"
 	digest "github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -397,10 +398,17 @@ func TestCLI_TimeoutStopsParsingForEveryLayer(t *testing.T) {
 	m.body = append([]byte(`{"layers":[`+strings.Repeat("{},", 700_000)+`{}],`), m.body[1:]...)
 	r.content["manifests/v1"] = m
 	out := t.TempDir()
+	// How long one parse takes differs a lot between machines, and with -race.
 	start := time.Now()
-	err := runCLI("-p", "--timeout", "2s", "-o", out, r.addr+"/a:v1")
-	if took := time.Since(start); took > 6*time.Second {
-		t.Errorf("took %v with --timeout 2s", took.Round(time.Millisecond))
+	if _, err := v1.ParseManifest(bytes.NewReader(m.body)); err != nil {
+		t.Fatal(err)
 	}
+	parse := time.Since(start)
+	start = time.Now()
+	err := runCLI("-p", "--timeout", "2s", "-o", out, r.addr+"/a:v1")
+	if took := time.Since(start) - 2*time.Second; took > 40*parse {
+		t.Errorf("went on for %v after --timeout, one parse takes %v", took, parse)
+	}
+	t.Logf("stopped %v after the timeout, one parse takes %v", time.Since(start)-2*time.Second, parse)
 	assertNoImage(t, out, err)
 }

@@ -135,6 +135,7 @@ func assertNoImage(t *testing.T, out string, err error) {
 // for an entry of an index then ignores that it was schema 1. That let any
 // manifest stand in for one that a pinned index names.
 func TestCLI_PinnedIndexCannotBeGivenAnotherImage(t *testing.T) {
+	requireUmoci(t)
 	r := newLyingRegistry(t)
 	good, evil := r.image("amd64", "good"), r.image("amd64", "evil")
 	index := indexOf(good)
@@ -172,6 +173,7 @@ func TestCLI_MislabelledIndexIsNotAnEmptyArtifact(t *testing.T) {
 
 // Asked for arm64, a registry can answer with a lone amd64 manifest.
 func TestCLI_PlatformIsCheckedWithoutAnIndex(t *testing.T) {
+	requireUmoci(t)
 	r := newLyingRegistry(t)
 	manifest := r.image("amd64", "amd64")
 	r.content["manifests/v1"] = served{contentType: ocispec.MediaTypeImageManifest, body: manifest}

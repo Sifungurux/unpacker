@@ -61,6 +61,7 @@ func TestCLI_ImageWithoutLayersIsRefused(t *testing.T) {
 // The listing is held in memory across pages and no digest covers it, so it
 // may name referrers and nothing else.
 func TestCLI_ReferrerListingIsBoundedAndNotRecorded(t *testing.T) {
+	requireUmoci(t)
 	r := newLyingRegistry(t)
 	manifest := r.image("amd64", "good")
 	r.content["manifests/v1"] = served{contentType: ocispec.MediaTypeImageManifest, body: manifest}
