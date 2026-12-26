@@ -559,6 +559,18 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 	if n := len(manifest.Layers); n > maxLayers {
 		return "", tooManyLayers(n)
 	}
+	// AppendImage has every layer parse the whole manifest for itself, all at
+	// once, which takes about six times its size in memory. An image of 127
+	// layers, Docker's maximum, gets there with a manifest of 500 KiB, and
+	// ordinary manifests are a hundredth of that.
+	const maxParsed = 64 << 20
+	raw, err := img.RawManifest()
+	if err != nil {
+		return "", fmt.Errorf("read manifest: %w", err)
+	}
+	if len(raw)*len(manifest.Layers) > maxParsed {
+		return "", limitErrorf("a manifest of %d bytes is too large for an image of %d layers", len(raw), len(manifest.Layers))
+	}
 	budget := newDownloadBudget(cfg.Limits)
 	if err := budget.chargeMetadata(ocispec.Descriptor{
 		Digest: digest.Digest(manifest.Config.Digest.String()),

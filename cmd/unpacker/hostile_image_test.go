@@ -300,3 +300,39 @@ func TestCLI_NamesThatClashAreRecordedAsOmitted(t *testing.T) {
 		}
 	}
 }
+
+// go-containerregistry parses the manifest again for every layer, all of them
+// at once, so either limit alone lets the two multiply.
+func TestCLI_ManifestSizeTimesLayersIsBounded(t *testing.T) {
+	image := func(r *lyingRegistry, layers, padding int) {
+		layer := plainTar(t, &tar.Header{Name: "f", Mode: 0644})
+		var blobs [][]byte
+		for range layers {
+			blobs = append(blobs, layer)
+		}
+		r.imageOf(ocispec.MediaTypeImageLayer, blobs, blobs)
+		var keys strings.Builder
+		for i := 0; keys.Len() < padding; i++ {
+			fmt.Fprintf(&keys, `"%x":"",`, i)
+		}
+		m := r.content["manifests/v1"]
+		m.body = append(m.body[:len(m.body)-1], `,"annotations":{`+strings.TrimSuffix(keys.String(), ",")+`}}`...)
+		r.content["manifests/v1"] = m
+	}
+	t.Run("both large", func(t *testing.T) {
+		r := newLyingRegistry(t)
+		image(r, 100, 1<<20)
+		out := t.TempDir()
+		err := runCLI("-p", "-o", out, r.addr+"/a:v1")
+		assertNoImage(t, out, err)
+		assertLimit(t, err)
+	})
+	t.Run("as many layers as Docker makes", func(t *testing.T) {
+		requireUmoci(t)
+		r := newLyingRegistry(t)
+		image(r, 127, 30<<10)
+		if err := runCLI("-p", "-o", t.TempDir(), r.addr+"/a:v1"); err != nil {
+			t.Errorf("an ordinary image was refused: %v", err)
+		}
+	})
+}

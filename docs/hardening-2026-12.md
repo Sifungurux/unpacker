@@ -620,3 +620,9 @@ Each replaced link meant going through all others: 38 s for 40,000. `--timeout` 
 honest image could run into that. Nothing is searched now: a deletion is a mark on a path, and links
 older than the mark on any parent count as gone. Compared with the real umoci on 1,750 random images,
 and four deliberate mistakes were each caught. Test: `TestImageMeter_ReplacingLinksIsCheap`.
+
+## F49: manifest size and layer count multiplied in memory · High · closed
+
+go-containerregistry has every layer parse the whole manifest, all at once. 400 layers with a 1 MiB
+manifest took 2.5 GB; the limits allowed 1,000 with 4 MiB. The two multiplied may now be at most 64 MiB.
+Test: `TestCLI_ManifestSizeTimesLayersIsBounded`.
