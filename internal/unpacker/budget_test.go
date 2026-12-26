@@ -91,15 +91,24 @@ func TestPull_CraneRejectsOversizedConfig(t *testing.T) {
 // length there is nothing to refuse up front, only a body to stop reading.
 func TestPull_CraneManifestIsBounded(t *testing.T) {
 	const total = 64 << 20
-	for _, declared := range []bool{true, false} {
-		t.Run(fmt.Sprintf("declared=%v", declared), func(t *testing.T) {
+	for name, tc := range map[string]struct{ declared, redirect bool }{
+		"declared length":   {declared: true},
+		"undeclared length": {},
+		"redirected":        {redirect: true},
+	} {
+		t.Run(name, func(t *testing.T) {
 			var sent atomic.Int64
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if !strings.Contains(r.URL.Path, "/manifests/") {
+				isManifest := strings.Contains(r.URL.Path, "/manifests/")
+				if !isManifest && r.URL.Path != "/elsewhere" {
+					return
+				}
+				if isManifest && tc.redirect {
+					http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
 					return
 				}
 				w.Header().Set("Content-Type", ocispec.MediaTypeImageManifest)
-				if declared {
+				if tc.declared {
 					w.Header().Set("Content-Length", fmt.Sprint(total))
 				}
 				chunk := make([]byte, 64<<10)

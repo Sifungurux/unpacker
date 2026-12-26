@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/crane"
+	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
@@ -89,6 +90,19 @@ func newOrasRepository(cfg *Config) (*orasremote.Repository, error) {
 	repo, err := orasremote.NewRepository(cfg.Image)
 	if err != nil {
 		return nil, fmt.Errorf("parse image reference: %w", err)
+	}
+
+	// oras takes everything before the first slash as a host; crane and docker
+	// config files read "myorg/app" as Docker Hub. Going on would contact, and
+	// offer Docker Hub credentials to, a host called "myorg". Refusing leaves
+	// such a reference to crane.
+	ref, err := name.ParseReference(cfg.Image)
+	if err != nil {
+		return nil, fmt.Errorf("parse image reference: %w", err)
+	}
+	if host := ref.Context().RegistryStr(); host != repo.Reference.Registry &&
+		(host != name.DefaultRegistry || repo.Reference.Registry != "docker.io") {
+		return nil, fmt.Errorf("%s does not name its registry: write it out, as in %s", cfg.Image, ref.Context().Name())
 	}
 
 	if cfg.Insecure {
@@ -391,7 +405,7 @@ type manifestLimit struct {
 
 func (m manifestLimit) RoundTrip(r *http.Request) (*http.Response, error) {
 	resp, err := m.next.RoundTrip(r)
-	if err != nil || !strings.Contains(r.URL.Path, "/manifests/") {
+	if err != nil || !isManifestRequest(r) {
 		return resp, err
 	}
 	if resp.ContentLength > m.max {
@@ -400,6 +414,21 @@ func (m manifestLimit) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	resp.Body = &limitedBody{ReadCloser: resp.Body, remaining: m.max, exceeded: m.exceeded}
 	return resp, nil
+}
+
+// isManifestRequest looks back through any redirects: the limit belongs to
+// what was asked for, not to the URL the registry sent us on to.
+func isManifestRequest(r *http.Request) bool {
+	for r != nil {
+		if strings.Contains(r.URL.Path, "/manifests/") {
+			return true
+		}
+		if r.Response == nil {
+			return false
+		}
+		r = r.Response.Request
+	}
+	return false
 }
 
 func (m manifestLimit) exceeded() error {

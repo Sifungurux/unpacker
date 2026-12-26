@@ -164,6 +164,13 @@ any URL that is not `https`, which also covers redirects and token realms.
 **Before.** `TestCredentials_NeverCrossAnInsecureTransportUnasked`: 4 of 10 cases failed.
 **After.** All 10 pass, including the 4 that check the opt-out still works.
 
+**Follow-up.** The automated commit review caught a regression in this fix. oras reads `myorg/app` as a
+host named `myorg`, while the config lookup reads it as Docker Hub, so Hub credentials would have been
+offered to `myorg`. (Environment credentials already were.) A reference the two clients read
+differently is now left to crane. `TestNewOrasRepository_RefusesAnAmbiguousHost` failed before. The
+same review found that a redirect stepped around the crane manifest limit; that is fixed, with a case
+in `TestPull_CraneManifestIsBounded`.
+
 **Behaviour change.** A private-range registry served over plain HTTP that worked without a flag now
 needs `--insecure-allow-credentials`.
 

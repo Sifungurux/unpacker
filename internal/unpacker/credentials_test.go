@@ -131,3 +131,23 @@ func TestCredentials_UnrelatedConfigIsNotRefused(t *testing.T) {
 		t.Errorf("Pull: %v", err)
 	}
 }
+
+// oras reads "myorg/app" as a host called myorg; Docker, crane and the config
+// file read it as a Docker Hub repository. A password looked up for one must
+// not be bound to the other.
+func TestNewOrasRepository_RefusesAnAmbiguousHost(t *testing.T) {
+	hub := dockerConfigFor(t, "https://index.docker.io/v1/")
+	for name, creds := range map[string]*Credentials{
+		"config":      {ConfigPath: hub},
+		"environment": {Username: "user", Password: "secret"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := newOrasRepository(&Config{Image: "myorg/app:v1", Creds: creds}); err == nil {
+				t.Error("expected a reference the two clients read differently to be refused")
+			}
+			if _, err := newOrasRepository(&Config{Image: "docker.io/myorg/app:v1", Creds: creds}); err != nil {
+				t.Errorf("a spelled-out Docker Hub reference should work: %v", err)
+			}
+		})
+	}
+}
