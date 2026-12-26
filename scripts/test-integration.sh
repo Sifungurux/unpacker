@@ -38,9 +38,9 @@ ENGINE=""
 
 # Fully qualified so podman never has to resolve a short name (it may prompt,
 # or resolve against a different registry than docker would).
-ALPINE_IMAGE="docker.io/library/alpine:3.21"
-REGISTRY_IMAGE="docker.io/library/registry:2"
-ORAS_IMAGE="ghcr.io/oras-project/oras:v1.3.0"
+ALPINE_IMAGE="docker.io/library/alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"
+REGISTRY_IMAGE="docker.io/library/registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373"
+ORAS_IMAGE="ghcr.io/oras-project/oras:v1.3.0@sha256:6ce045ce069a89934d6666b8b49f9c4c0145201bd6de6dbe2aee267814c55468"
 
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }

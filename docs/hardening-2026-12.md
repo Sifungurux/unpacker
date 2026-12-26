@@ -255,3 +255,34 @@ an old image.
 
 **Before.** `TestUnpack_ReplacesAnImageWithReadOnlyDirs`: permission denied. **After.** Passes, as does
 `TestRemoveTree_DoesNotFollowLinks`.
+
+## F8: the release build changed its own dependencies · Low · closed
+
+`go mod tidy` in the goreleaser hook is now `go mod verify`. Checked with `goreleaser check`, a local
+snapshot build, and `go mod tidy -diff`, which prints nothing.
+
+## F9: govulncheck unpinned and never scheduled · Low · pin closed, schedule not exercised
+
+Pinned to v1.11.0. A weekly workflow scans the default branch, and a separate job, the only one with
+a write token, opens or updates an issue on failure. The cost of not having this showed up in F12: 16
+reachable advisories in an idle repository.
+
+**Not exercised.** GitHub runs `schedule` and `workflow_dispatch` only for workflows on the default
+branch, so this can be tried once merged. GitHub also switches schedules off in a public repository
+after 60 days without activity, and this one was idle for 108, so the schedule is not a full answer.
+
+## F7: unsigned releases, unpinned actions · Medium · pins closed, signing NOT closed (ledger D16)
+
+Every action is pinned to a commit, with its version in a comment. goreleaser and cosign versions are
+pinned too. `checksums.txt` is signed keyless and the bundle published beside it; the workflow then
+verifies its own signature. `workflow_dispatch` rehearses all of that without publishing.
+
+**Not exercised, so not closed.** The driver says a signing step that has never run is not closed.
+Running it needs the merged workflow or a tag, and a tag would publish a real release. To close it,
+run the `release` workflow by hand after merging, then verify a real release with the README command.
+The SBOM that D16 also mentions was not in the driver's scope and is not done.
+
+## F21: container images referenced by tag · Medium · closed (found here)
+
+The `Dockerfile` base images, and the images the integration script runs, were tags that can move.
+They are pinned by digest. Checked by building the image and running all three suites.

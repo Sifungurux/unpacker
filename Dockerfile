@@ -1,6 +1,6 @@
 # Cross-compiled from the build platform rather than emulated on the target:
 # CGO is off, so GOARCH is all that is needed.
-FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS builder
 ARG TARGETARCH
 WORKDIR /build
 COPY go.mod go.sum ./
@@ -8,7 +8,7 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -o unpacker ./cmd/unpacker
 
-FROM alpine:3.22
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 ARG TARGETARCH
 ARG UMOCI_VERSION=0.6.0
 # Hashes are pinned here rather than taken from the checksum file published

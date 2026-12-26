@@ -391,7 +391,7 @@ Add a test using an httptest server that accepts and never responds, asserting t
 within a short --timeout rather than hanging, and one asserting no staging directory survives.
 ```
 
-### D16 · ⛔ open · Releases are unsigned, and the workflow's actions are not pinned
+### D16 · ◐ implemented, signing not yet exercised (hardening-2026-12, F7) · Releases are unsigned, and the workflow's actions are not pinned
 
 **What.** `.goreleaser.yaml` produces `checksums.txt` and nothing else: no signature, no SBOM,
 no provenance. A tool whose headline v0.9.0 feature is *verifying other people's signatures*
@@ -578,7 +578,8 @@ Four small leftovers in unpacker, from the 2026-08-31 review's P3. Do them as se
 - ~~**D14** — `runUmoci` outside the limit system.~~ Done, by measuring rather than option (a); see
   `hardening-2026-12.md` F6.
 - ~~**D15** — no timeout, no signal handling.~~ Done, see `hardening-2026-12.md` F2.
-- **D16** — unsigned releases, unpinned actions.
+- **D16** — actions are pinned and signing is written, but it has not run yet: rehearse it with the
+  release workflow's `workflow_dispatch`. No SBOM.
 - **D17** — notation. Needs a decision on whether anything in the estate signs with it.
 - **D18** — subjectless referrer; needs registry evidence before tightening.
 - ~~**D19** — five small leftovers.~~ Done, except that `--platform all` was deliberately not
