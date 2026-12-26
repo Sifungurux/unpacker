@@ -532,12 +532,18 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read manifest: %w", err)
 	}
+	if n := len(manifest.Layers); n > maxLayers {
+		return "", tooManyLayers(n)
+	}
 	budget := newDownloadBudget(cfg.Limits)
 	if err := budget.chargeMetadata(ocispec.Descriptor{
 		Digest: digest.Digest(manifest.Config.Digest.String()),
 		Size:   manifest.Config.Size,
 	}); err != nil {
 		return "", err
+	}
+	if len(manifest.Layers) == 0 {
+		return "", fmt.Errorf("image %s lists no layers: nothing to unpack", servedDigest)
 	}
 	if cfg.Platform != "" {
 		if err := checkPlatform(img, cfg.Platform); err != nil {

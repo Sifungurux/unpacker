@@ -103,6 +103,16 @@ func (l Limits) withDefaults() Limits {
 	return l
 }
 
+// maxLayers bounds a manifest's layers by count. Their declared sizes do not:
+// an empty layer is free by that measure, and still costs requests, files and,
+// in go-containerregistry, a goroutine that parses the whole manifest again.
+// Container runtimes stop well below this.
+const maxLayers = 1000
+
+func tooManyLayers(n int) error {
+	return limitErrorf("manifest lists %d layers, over the fixed limit of %d", n, maxLayers)
+}
+
 type layer struct {
 	ocispec.Descriptor
 	file string // name under tmp/ on the oras path, one path element
@@ -122,6 +132,10 @@ func parseLayers(manifestBytes []byte, reserved ...string) ([]layer, error) {
 	}
 	if err := json.Unmarshal(manifestBytes, &m); err != nil {
 		return nil, fmt.Errorf("parse manifest: %w", err)
+	}
+
+	if len(m.Layers) > maxLayers {
+		return nil, tooManyLayers(len(m.Layers))
 	}
 
 	// Every hash is reserved up front, so a title that spells out another
