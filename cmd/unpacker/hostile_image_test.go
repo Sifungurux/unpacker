@@ -246,3 +246,53 @@ func TestCLI_FileNamesDoNotDecideWhatIsAnArchive(t *testing.T) {
 		})
 	}
 }
+
+// Where case is ignored one of these overwrites, or deletes, the other.
+func TestCLI_NamesThatClashAreRecordedAsOmitted(t *testing.T) {
+	file := func(name string) *tar.Header { return &tar.Header{Name: name, Mode: 0644} }
+	probe := t.TempDir()
+	if err := os.WriteFile(filepath.Join(probe, "probe"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := os.Stat(filepath.Join(probe, "PROBE"))
+	ignoresCase := err == nil
+	for name, tc := range map[string]struct {
+		layers    [][]*tar.Header
+		clash     bool
+		imageOnly bool
+	}{
+		"files":                 {layers: [][]*tar.Header{{file("d/Values"), file("d/values")}}, clash: true},
+		"files in two layers":   {layers: [][]*tar.Header{{file("Values")}, {file("values")}}, clash: true},
+		"files in a directory":  {layers: [][]*tar.Header{{file("D/f"), file("d/f")}}, clash: true},
+		"a whiteout":            {layers: [][]*tar.Header{{file("Dir/f")}, {file(".wh.dir")}}, clash: true, imageOnly: true},
+		"the same file twice":   {layers: [][]*tar.Header{{file("f"), file("f")}}},
+		"directories that join": {layers: [][]*tar.Header{{file("D/a"), file("d/b")}}},
+	} {
+		for _, kind := range []string{"artifact", "image"} {
+			if tc.imageOnly && kind != "image" {
+				continue
+			}
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				r := newLyingRegistry(t)
+				mediaType := "application/vnd.cncf.helm.chart.content.v1.tar"
+				if kind == "image" {
+					requireUmoci(t)
+					mediaType = ocispec.MediaTypeImageLayer
+				}
+				var layers [][]byte
+				for _, headers := range tc.layers {
+					layers = append(layers, plainTar(t, headers...))
+				}
+				r.imageOf(mediaType, layers, layers)
+				out := t.TempDir()
+				if err := runCLI("-p", "-o", out, r.addr+"/a:v1"); err != nil {
+					t.Fatal(err)
+				}
+				want := tc.clash && ignoresCase
+				if got := readResult(t, out).Omitted; (len(got) == 1) != want {
+					t.Errorf("omitted = %q, want a clash: %v", got, want)
+				}
+			})
+		}
+	}
+}

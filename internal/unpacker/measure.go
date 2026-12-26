@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"os"
 	"path"
@@ -44,10 +45,10 @@ const (
 
 // measureLayers holds an image to --max-image-bytes, and refuses what umoci
 // cannot be trusted with. It returns the entries umoci will not reproduce.
-// ignoresCase is about the file system umoci will write to.
-func measureLayers(ctx context.Context, tmpDir string, layers []layer, lim Limits, ignoresCase bool) (skipped map[byte]int, err error) {
+// names is nil if the file system umoci will write to tells all names apart.
+func measureLayers(ctx context.Context, tmpDir string, layers []layer, lim Limits, names *nameClashes) (skipped map[byte]int, err error) {
 	m := newImageMeter(lim.MaxImageBytes)
-	m.ignoresCase = ignoresCase
+	m.names, m.ignoresCase = names, names != nil
 	zstdLayers := 0
 	for _, l := range layers {
 		if strings.HasSuffix(l.MediaType, "+zstd") {
@@ -87,6 +88,7 @@ type imageMeter struct {
 	// path in below was written.
 	ignoresCase bool
 	spelled     map[spelling]string
+	names       *nameClashes
 }
 
 type imageLink struct {
@@ -188,7 +190,7 @@ const maxKept, mapEntry = 256 << 20, 200
 // to the links. The steps are those of UnpackEntry in umoci's oci/layer.
 func (m *imageMeter) entry(hdr *tar.Header) error {
 	if m.kept > maxKept {
-		return limitErrorf("the image's links take more than %d bytes to keep track of", maxKept)
+		return limitErrorf("the image's paths take more than %d bytes to keep track of", maxKept)
 	}
 	m.remaining -= int64(len(hdr.Name) + len(hdr.Linkname))
 	for _, v := range hdr.PAXRecords {
@@ -231,10 +233,12 @@ func (m *imageMeter) entry(hdr *tar.Header) error {
 				return err
 			}
 		}
-		m.forget(name, m.layer) // what this layer has put there stays
+		m.kept += m.names.add(name, false) // it deletes the other one
+		m.forget(name, m.layer)            // what this layer has put there stays
 		return nil
 	}
 
+	m.kept += m.names.add(name, hdr.Typeflag == tar.TypeDir)
 	if hdr.Typeflag == tar.TypeDir {
 		m.unlink(name)
 		return nil
@@ -267,7 +271,7 @@ func (m *imageMeter) link(name, target string) {
 	m.unlink(name)
 	m.links[name] = imageLink{target, m.layer}
 	m.kept += len(name) + len(target) + mapEntry
-	m.eachPrefix(name, func(p string, key spelling) {
+	eachPrefix(name, m.ignoresCase, func(p string, key spelling) {
 		if m.below[p] == 0 {
 			m.kept += mapEntry
 		}
@@ -283,7 +287,7 @@ func (m *imageMeter) unlink(name string) {
 		return
 	}
 	delete(m.links, name)
-	m.eachPrefix(name, func(p string, key spelling) {
+	eachPrefix(name, m.ignoresCase, func(p string, key spelling) {
 		if m.below[p]--; m.below[p] == 0 {
 			delete(m.below, p)
 			delete(m.spelled, key)
@@ -292,15 +296,15 @@ func (m *imageMeter) unlink(name string) {
 }
 
 // eachPrefix calls f for /a, /a/b and /a/b/c, given the last. key is only
-// worked out where it is needed.
-func (m *imageMeter) eachPrefix(name string, f func(p string, key spelling)) {
+// worked out if withKey is set.
+func eachPrefix(name string, withKey bool, f func(p string, key spelling)) {
 	var key spelling
 	for start := 1; start <= len(name); {
 		end := len(name)
 		if i := strings.IndexByte(name[start:], '/'); i >= 0 {
 			end = start + i
 		}
-		if m.ignoresCase {
+		if withKey {
 			key = key.child(name[start:end])
 		}
 		f(name[:end], key)
@@ -356,6 +360,59 @@ func spellingOf(p string) (s spelling) {
 		s = s.child(name)
 	}
 	return s
+}
+
+// nameClashes finds the files that replace each other only because the file
+// system ignores case. That is no reason to refuse: images with Linux's headers
+// have xt_MARK.h and xt_mark.h. But image/ then lacks one of them, so it is said.
+//
+// Both sides are hashes, seeded so that collisions cannot be prepared, because
+// an image can have millions of paths.
+type nameClashes struct {
+	seed    maphash.Seed
+	written map[uint64]uint64 // how a path was first written, by its spelling
+	count   int
+	example string
+}
+
+// newNameClashes returns nil, on which every method does nothing, if the file
+// system of dir tells all names apart.
+func newNameClashes(dir string) (*nameClashes, error) {
+	ignoresCase, err := dirIgnoresCase(dir)
+	if err != nil || !ignoresCase {
+		return nil, err
+	}
+	return &nameClashes{seed: maphash.MakeSeed(), written: map[uint64]uint64{}}, nil
+}
+
+// add records an absolute path, and returns about how much memory that took.
+// Directories do not clash, they join. After a directory is deleted by a later
+// layer its files still count, so for an image this can say too much.
+func (c *nameClashes) add(name string, isDir bool) (kept int) {
+	if c == nil {
+		return 0
+	}
+	eachPrefix(name, true, func(p string, key spelling) {
+		k, path := maphash.Bytes(c.seed, key[:]), maphash.String(c.seed, p)
+		first, ok := c.written[k]
+		if !ok {
+			c.written[k] = path
+			kept += 40
+		} else if first != path && p == name && !isDir {
+			if c.count++; c.count == 1 {
+				c.example = strings.Clone(name)
+			}
+		}
+	})
+	return kept
+}
+
+// omitted is what to put in result.json.
+func (c *nameClashes) omitted() []string {
+	if c == nil || c.count == 0 {
+		return nil
+	}
+	return []string{fmt.Sprintf("%d files, or as many others that they replaced: this file system ignores the difference between their names, which is usually case (first: %q)", c.count, c.example)}
 }
 
 // dirIgnoresCase reports whether two spellings can be one file in dir: in

@@ -583,3 +583,21 @@ With no layer matching `--mediatype`, only the file that sorts first was looked 
 a `0.txt` was copied as it was, exit 0, while the log said there was no archive; next to a `z.txt` it
 was refused. Now every file is looked at, and both are refused, as on the crane path.
 Test: `TestCLI_FileNamesDoNotDecideWhatIsAnArchive`.
+
+## F46: files that replaced each other were not mentioned · Medium · closed
+
+Where case is ignored, `values.yaml` overwrites `Values.yaml` and the run said nothing. This is now
+listed under `omitted`, for artifacts and images. It is not refused, because ordinary images have such
+files: Linux's own headers include `xt_MARK.h` and `xt_mark.h`.
+Test: `TestCLI_NamesThatClashAreRecordedAsOmitted`.
+
+## Low
+
+- Open: a Helm chart pushed with its provenance file is refused, because the bare word `helm` also
+  matches the `.prov` layer, which is not an archive. Fails closed.
+- Open: on a file system that ignores case, an image with directories like `terminfo/A` and
+  `terminfo/a` is refused if one of them holds a link.
+- Open: removing a very large staging tree after `--timeout` is not itself under the timeout.
+- Open: the README says credentials are never offered to another host; both clients do send them to the
+  HTTPS token service the registry names, as the protocol intends.
+- Known: the Rekor v1 without TSA case (F26).

@@ -286,34 +286,38 @@ func unpackInto(ctx context.Context, cfg *Config, imageDir string) (omitted []st
 	// hasTar: oras file store saved blob by annotated filename (e.g. chart-1.0.0.tgz)
 	// hasBlobs: OCI layout with blobs/sha256/ structure (crane output or oras with digest naming)
 	if hasTar || hasBlobs {
+		names, err := newNameClashes(filepath.Dir(imageDir))
+		if err != nil {
+			return nil, err
+		}
 		if len(allowed) > 0 {
 			for _, l := range layers {
 				if !allowedMediaType(l.MediaType, cfg.AllowedTypes) {
 					omitted = append(omitted, fmt.Sprintf("layer %s: type %q does not match --mediatype", l.Digest, l.MediaType))
 				}
 			}
-			skipped, err := extractLayers(ctx, tmpDir, imageDir, allowed, lim)
+			skipped, err := extractLayers(ctx, tmpDir, imageDir, allowed, lim, names)
 			if len(skipped) > 0 {
 				omitted = append(omitted, fmt.Sprintf("%d tar entries that are not files or directories: %s",
 					totalSkipped(skipped), describeSkipped(skipped)))
 			}
+			omitted = append(omitted, names.omitted()...)
 			for _, o := range omitted {
 				log.Printf("warning: not in image/: %s", o)
 			}
 			return omitted, err
 		}
-		ignoresCase, err := dirIgnoresCase(filepath.Dir(imageDir))
-		if err != nil {
-			return nil, err
-		}
-		skipped, err := measureLayers(ctx, tmpDir, layers, lim, ignoresCase)
+		skipped, err := measureLayers(ctx, tmpDir, layers, lim, names)
 		if err != nil {
 			return nil, err
 		}
 		if len(skipped) > 0 {
 			omitted = append(omitted, fmt.Sprintf("%d device nodes, left as empty files: %s",
 				totalSkipped(skipped), describeSkipped(skipped)))
-			log.Printf("warning: not in image/: %s", omitted[0])
+		}
+		omitted = append(omitted, names.omitted()...)
+		for _, o := range omitted {
+			log.Printf("warning: not in image/: %s", o)
 		}
 		return omitted, runUmoci(ctx, tmpDir, imageDir)
 	}
@@ -368,7 +372,7 @@ func mediaTypeComponents(mediaType string) []string {
 // extractLayers extracts every allowed layer into imageDir in manifest order,
 // so a later layer overwrites an earlier one exactly as an image would.
 // lim must already be resolved by withDefaults.
-func extractLayers(ctx context.Context, tmpDir, imageDir string, layers []layer, lim Limits) (skipped map[byte]int, err error) {
+func extractLayers(ctx context.Context, tmpDir, imageDir string, layers []layer, lim Limits, names *nameClashes) (skipped map[byte]int, err error) {
 	skipped = map[byte]int{}
 	if err := os.MkdirAll(imageDir, 0755); err != nil {
 		return nil, fmt.Errorf("create image dir: %w", err)
@@ -381,7 +385,7 @@ func extractLayers(ctx context.Context, tmpDir, imageDir string, layers []layer,
 		if err != nil {
 			return nil, err
 		}
-		written, entries, err := extractTar(ctx, src, imageDir, budget, skipped)
+		written, entries, err := extractTar(ctx, src, imageDir, budget, skipped, names)
 		if err != nil {
 			return nil, fmt.Errorf("extract layer %s: %w", l.Digest, err)
 		}
@@ -448,7 +452,7 @@ func dirExists(path string) bool {
 // ExtractTar extracts a .tar.gz file to destDir, bounded by lim. A zero-value
 // lim resolves to the defaults. Exported for testing.
 func ExtractTar(ctx context.Context, tarPath, destDir string, lim Limits) error {
-	_, _, err := extractTar(ctx, tarPath, destDir, lim.withDefaults(), map[byte]int{})
+	_, _, err := extractTar(ctx, tarPath, destDir, lim.withDefaults(), map[byte]int{}, nil)
 	return err
 }
 
@@ -456,7 +460,7 @@ func ExtractTar(ctx context.Context, tarPath, destDir string, lim Limits) error 
 // extracting several layers can share one budget between them. lim must
 // already be resolved by withDefaults. Entries of a kind that is never
 // extracted are counted in skipped.
-func extractTar(ctx context.Context, tarPath, destDir string, lim Limits, skipped map[byte]int) (total int64, entries int, err error) {
+func extractTar(ctx context.Context, tarPath, destDir string, lim Limits, skipped map[byte]int, names *nameClashes) (total int64, entries int, err error) {
 	f, err := os.Open(tarPath)
 	if err != nil {
 		return 0, 0, fmt.Errorf("open tar: %w", err)
@@ -511,6 +515,7 @@ func extractTar(ctx context.Context, tarPath, destDir string, lim Limits, skippe
 			if err := os.MkdirAll(target, mode); err != nil {
 				return total, entries, err
 			}
+			names.add(target[len(cleanDest)-1:], true)
 		// The last two are regular files with content, by older names. Every
 		// other tool extracts them, so skipping them would lose data.
 		case tar.TypeReg, tar.TypeCont, tar.TypeGNUSparse:
@@ -521,6 +526,7 @@ func extractTar(ctx context.Context, tarPath, destDir string, lim Limits, skippe
 			if err != nil {
 				return total, entries, err
 			}
+			names.add(target[len(cleanDest)-1:], false)
 			// Read one byte past whichever limit binds first, so an
 			// over-large entry is detected without writing it out in full.
 			// hdr.Size is not consulted: it is attacker-controlled, and only
