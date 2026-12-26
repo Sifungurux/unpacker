@@ -613,3 +613,10 @@ F47, and a fifth fresh reviewer found F48 to F51. Not clean.
 
 F46 only looked at files arriving last. Where case is ignored, a directory `values` also replaces a file
 `Values`. Test: two more cases in `TestCLI_NamesThatClashAreRecordedAsOmitted`.
+
+## F48: replacing many links took quadratic time · Low · closed (introduced by F38)
+
+Each replaced link meant going through all others: 38 s for 40,000. `--timeout` did stop it, but an
+honest image could run into that. Nothing is searched now: a deletion is a mark on a path, and links
+older than the mark on any parent count as gone. Compared with the real umoci on 1,750 random images,
+and four deliberate mistakes were each caught. Test: `TestImageMeter_ReplacingLinksIsCheap`.

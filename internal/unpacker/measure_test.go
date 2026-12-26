@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 )
 
@@ -106,12 +108,15 @@ func TestImageMeter_NeverCountsLessThanUmociMakes(t *testing.T) {
 				}
 				return nil
 			})
-			same := len(got) == len(m.links)
-			for p, l := range m.links {
-				same = same && got[p] == l.target
+			want := map[string]string{}
+			for p := range m.links {
+				if l, ok := m.linkAt(p); ok {
+					want[p] = l.target
+				}
 			}
+			same := maps.Equal(got, want)
 			if !same {
-				t.Errorf("seed %d: links differ\numoci: %v\nmeter: %v\n%v", seed, got, m.links, log)
+				t.Errorf("seed %d: links differ\numoci: %v\nmeter: %v\n%v", seed, got, want, log)
 			}
 		}
 	}
@@ -287,4 +292,39 @@ func TestSpelling_CoversWhatThisFileSystemFolds(t *testing.T) {
 		}
 	}
 	t.Logf("%d names collided", collisions)
+}
+
+// A layer can replace or delete links as often as it likes, so doing that must
+// not mean going through all the others.
+func TestImageMeter_ReplacingLinksIsCheap(t *testing.T) {
+	const n = 20_000
+	link := func(name string) *tar.Header {
+		return &tar.Header{Name: name, Typeflag: tar.TypeSymlink, Linkname: "x"}
+	}
+	for name, again := range map[string]func(i int) *tar.Header{
+		"by a link":   func(i int) *tar.Header { return link(fmt.Sprintf("d%d/s", i)) },
+		"by a file":   func(i int) *tar.Header { return &tar.Header{Name: fmt.Sprintf("d%d/s", i)} },
+		"by deletion": func(i int) *tar.Header { return &tar.Header{Name: fmt.Sprintf(".wh.d%d", i)} },
+		"by nothing":  func(int) *tar.Header { return &tar.Header{Name: ".wh..wh..opq"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newImageMeter(1 << 40)
+			start := time.Now()
+			for i := range 2 * n {
+				hdr := link(fmt.Sprintf("d%d/s", i))
+				if i >= n {
+					if i == n {
+						m.beginLayer()
+					}
+					hdr = again(i - n)
+				}
+				if err := m.entry(hdr); err != nil {
+					t.Fatal(err)
+				}
+				if took := time.Since(start); took > 3*time.Second {
+					t.Fatalf("%v for %d entries", took, i)
+				}
+			}
+		})
+	}
 }

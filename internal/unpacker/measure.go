@@ -76,30 +76,36 @@ type imageMeter struct {
 	skipped    map[byte]int
 	previous   []string // where the last entry went, for pathElements
 
-	// links are the symlinks that exist at this point, by resolved path. They
-	// matter because umoci creates the directories a link points at, however
-	// many, when an entry is written through it.
+	// links are the symlinks there have been, by resolved path. They matter
+	// because umoci creates the directories a link points at, however many, when
+	// an entry is written through it.
+	//
+	// Nothing is taken out again, since a layer can delete as often as it likes
+	// and finding what is below a path takes long. Instead every link has a
+	// number, counting up, and under has, for each path a link was ever at or
+	// below, the number that a link there needs to still exist.
 	links map[string]imageLink
-	below map[string]int // how many links are at or under a path
-	layer int
+	under map[string]int
+	last  int // the number of the newest link
+	lower int // the same, when this layer began
 	kept  int // roughly the bytes ever put in these maps, which do not shrink
 
 	// Where case is ignored, "S" is the link "s" as well. spelled has how every
-	// path in below was written.
+	// path in under was last written, with the number of the link that did.
 	ignoresCase bool
-	spelled     map[spelling]string
+	spelled     map[spelling]imageLink
 	names       *nameClashes
 }
 
 type imageLink struct {
 	target string
-	layer  int
+	number int
 }
 
 func newImageMeter(limit int64) *imageMeter {
 	return &imageMeter{remaining: limit, zstdWindow: maxZstdWindow,
 		skipped: map[byte]int{}, links: map[string]imageLink{},
-		below: map[string]int{}, spelled: map[spelling]string{}}
+		under: map[string]int{"": 0}, spelled: map[spelling]imageLink{}}
 }
 
 // measureLayer takes what l expands to off m.remaining, and stops reading once
@@ -145,8 +151,7 @@ func (m *imageMeter) measureLayer(ctx context.Context, tmpDir string, l layer) e
 	}
 	stream = ctxReader{ctx, stream}
 
-	m.layer++
-	m.previous = nil
+	m.beginLayer()
 	err = m.measureTar(ctx, tar.NewReader(stream))
 	if err == nil && drain && m.remaining >= 0 {
 		_, err = io.Copy(io.Discard, stream)
@@ -155,6 +160,10 @@ func (m *imageMeter) measureLayer(ctx context.Context, tmpDir string, l layer) e
 		return limitErrorf("its zstd window is over the %d bytes this image may use per layer", m.zstdWindow)
 	}
 	return err
+}
+
+func (m *imageMeter) beginLayer() {
+	m.lower, m.previous = m.last, nil
 }
 
 func (m *imageMeter) measureTar(ctx context.Context, tr *tar.Reader) error {
@@ -183,7 +192,7 @@ func (m *imageMeter) measureTar(ctx context.Context, tr *tar.Reader) error {
 
 // maxKept is how much an imageMeter may remember. Ordinary images need a few
 // MiB. --max-image-bytes does not do for this: it is meant for a disk. mapEntry
-// is about what an entry in links, or in below and spelled, takes.
+// is about what an entry in links, or in under and spelled, takes.
 const maxKept, mapEntry = 256 << 20, 200
 
 // entry charges one tar entry, content aside, and keeps track of what it does
@@ -234,16 +243,18 @@ func (m *imageMeter) entry(hdr *tar.Header) error {
 			}
 		}
 		m.kept += m.names.add(name, false) // it deletes the other one
-		m.forget(name, m.layer)            // what this layer has put there stays
+		m.forget(name, m.lower+1)          // what this layer has put there stays
 		return nil
 	}
 
 	m.kept += m.names.add(name, hdr.Typeflag == tar.TypeDir)
 	if hdr.Typeflag == tar.TypeDir {
-		m.unlink(name)
+		if _, ok := m.linkAt(name); ok {
+			m.forget(name, m.last+1)
+		}
 		return nil
 	}
-	m.forget(name, m.layer+1)
+	m.forget(name, m.last+1)
 	switch hdr.Typeflag {
 	case tar.TypeSymlink:
 		// Cloned because it is a piece of the whole extended header, which can
@@ -258,7 +269,7 @@ func (m *imageMeter) entry(hdr *tar.Header) error {
 		if err := m.checkPath(dir + "/" + base); err != nil {
 			return err
 		}
-		if l, ok := m.links[dir+"/"+base]; ok {
+		if l, ok := m.linkAt(dir + "/" + base); ok {
 			m.link(name, l.target)
 		}
 	case tar.TypeChar, tar.TypeBlock:
@@ -268,31 +279,37 @@ func (m *imageMeter) entry(hdr *tar.Header) error {
 }
 
 func (m *imageMeter) link(name, target string) {
-	m.unlink(name)
-	m.links[name] = imageLink{target, m.layer}
+	m.last++
+	m.links[name] = imageLink{target, m.last}
 	m.kept += len(name) + len(target) + mapEntry
 	eachPrefix(name, m.ignoresCase, func(p string, key spelling) {
-		if m.below[p] == 0 {
+		if _, ok := m.under[p]; !ok {
+			m.under[p] = 0
 			m.kept += mapEntry
 		}
-		m.below[p]++
 		if m.ignoresCase {
-			m.spelled[key] = p
+			m.spelled[key] = imageLink{p, m.last}
 		}
 	})
 }
 
-func (m *imageMeter) unlink(name string) {
-	if _, ok := m.links[name]; !ok {
-		return
+// forget drops the links at or below name with a number under before.
+func (m *imageMeter) forget(name string, before int) {
+	if _, ok := m.under[name]; ok {
+		m.under[name] = max(m.under[name], before)
 	}
-	delete(m.links, name)
-	eachPrefix(name, m.ignoresCase, func(p string, key spelling) {
-		if m.below[p]--; m.below[p] == 0 {
-			delete(m.below, p)
-			delete(m.spelled, key)
-		}
-	})
+}
+
+// needed is the number a link at name needs to exist.
+func (m *imageMeter) needed(name string) int {
+	n := m.under[""]
+	eachPrefix(name, false, func(p string, _ spelling) { n = max(n, m.under[p]) })
+	return n
+}
+
+func (m *imageMeter) linkAt(name string) (imageLink, bool) {
+	l, ok := m.links[name]
+	return l, ok && l.number >= m.needed(name)
 }
 
 // eachPrefix calls f for /a, /a/b and /a/b/c, given the last. key is only
@@ -317,8 +334,8 @@ func eachPrefix(name string, withKey bool, f func(p string, key spelling)) {
 // go through the link where the meter sees another name. Files overwrite each
 // other in such an image, so it could not be unpacked faithfully here anyway.
 func (m *imageMeter) checkSpelling(p string, key spelling) error {
-	if other, ok := m.spelled[key]; ok && other != p {
-		return fmt.Errorf("%q and %q are the same path on this file system, which ignores the difference", p, other)
+	if other, ok := m.spelled[key]; ok && other.target != p && other.number >= m.needed(other.target) {
+		return fmt.Errorf("%q and %q are the same path on this file system, which ignores the difference", p, other.target)
 	}
 	return nil
 }
@@ -442,18 +459,6 @@ func dirIgnoresCase(dir string) (bool, error) {
 	return false, nil
 }
 
-// forget drops the links at or under name that came before the given layer.
-func (m *imageMeter) forget(name string, before int) {
-	if name != "" && m.below[name] == 0 {
-		return
-	}
-	for p, l := range m.links {
-		if l.layer < before && (p == name || strings.HasPrefix(p, name+"/")) {
-			m.unlink(p)
-		}
-	}
-}
-
 // maxLinks is where umoci gives up too. maxPath is Linux's limit on a path, and
 // maxSteps is for a path that keeps going down and up again.
 const maxPath, maxLinks, maxSteps = 4096, 255, 2 * 4096
@@ -467,7 +472,13 @@ func (m *imageMeter) resolve(dir string) (string, error) {
 	}
 	todo := strings.Split(dir, "/")
 	resolved := ""
-	keys := []spelling{{}} // of resolved and of each directory above it
+	// Of resolved and of each directory above it: its spelling, and the number
+	// a link in it needs. Kept because asking needed at every step is quadratic.
+	type directory struct {
+		key    spelling
+		needed int
+	}
+	dirs := []directory{{needed: m.under[""]}}
 	followed := 0
 	for steps := 0; len(todo) > 0; steps++ {
 		if steps > maxSteps || followed > maxLinks || len(todo) > maxPath || len(resolved) > maxPath {
@@ -480,26 +491,27 @@ func (m *imageMeter) resolve(dir string) (string, error) {
 			continue
 		case "..":
 			resolved = resolved[:max(strings.LastIndexByte(resolved, '/'), 0)]
-			keys = keys[:max(len(keys)-1, 1)]
+			dirs = dirs[:max(len(dirs)-1, 1)]
 			continue
 		}
 		candidate := resolved + "/" + next
-		var key spelling
+		d := dirs[len(dirs)-1]
+		d.needed = max(d.needed, m.under[candidate])
 		if m.ignoresCase {
-			key = keys[len(keys)-1].child(next)
-			if err := m.checkSpelling(candidate, key); err != nil {
+			d.key = d.key.child(next)
+			if err := m.checkSpelling(candidate, d.key); err != nil {
 				return "", err
 			}
 		}
 		l, ok := m.links[candidate]
-		if !ok {
+		if !ok || l.number < d.needed {
 			resolved = candidate
-			keys = append(keys, key)
+			dirs = append(dirs, d)
 			continue
 		}
 		if path.IsAbs(l.target) {
 			resolved = ""
-			keys = keys[:1]
+			dirs = dirs[:1]
 		}
 		followed++
 		todo = append(strings.Split(l.target, "/"), todo...)
