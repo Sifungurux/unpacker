@@ -308,7 +308,11 @@ func unpackInto(ctx context.Context, cfg *Config, imageDir string) (omitted []st
 			}
 			return omitted, err
 		}
-		skipped, err := measureLayers(ctx, tmpDir, layers, lim)
+		ignoresCase, err := dirIgnoresCase(filepath.Dir(imageDir))
+		if err != nil {
+			return nil, err
+		}
+		skipped, err := measureLayers(ctx, tmpDir, layers, lim, ignoresCase)
 		if err != nil {
 			return nil, err
 		}

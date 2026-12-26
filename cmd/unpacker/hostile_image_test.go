@@ -170,7 +170,20 @@ func TestCLI_SymlinksCannotHideDirectories(t *testing.T) {
 			&tar.Header{Name: fmt.Sprintf("h%d/l/f", i), Mode: 0644})
 		swapped = append(swapped, link("x", fmt.Sprintf("d%d", i), tar.TypeSymlink), &tar.Header{Name: "s/f", Mode: 0644})
 	}
-	for name, headers := range map[string][]*tar.Header{"direct": direct, "through hard links": hard, "through a swapped link": swapped} {
+	cases := map[string][]*tar.Header{"direct": direct, "through hard links": hard, "through a swapped link": swapped}
+	// Where a file system ignores case, S is the link s.
+	probe := t.TempDir()
+	if err := os.WriteFile(filepath.Join(probe, "probe"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(probe, "PROBE")); err == nil {
+		for i := range 10 {
+			cases["in another case"] = append(cases["in another case"],
+				link(fmt.Sprintf("s%d", i), fmt.Sprintf("d%d/%s", i, deep), tar.TypeSymlink),
+				&tar.Header{Name: fmt.Sprintf("S%d/f", i), Mode: 0644})
+		}
+	}
+	for name, headers := range cases {
 		t.Run(name, func(t *testing.T) {
 			r := newLyingRegistry(t)
 			layer := plainTar(t, headers...)
@@ -181,6 +194,10 @@ func TestCLI_SymlinksCannotHideDirectories(t *testing.T) {
 			filepath.WalkDir(filepath.Join(out, "image"), func(string, fs.DirEntry, error) error { made++; return nil }) //nolint:errcheck // counting
 			if made > 1000 {
 				t.Errorf("made %d entries under a limit worth 1000", made)
+			}
+			if name == "in another case" {
+				assertNoImage(t, out, err) // refused for what it is, not for its size
+				return
 			}
 			assertLimit(t, err)
 		})

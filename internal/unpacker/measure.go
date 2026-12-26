@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"github.com/klauspost/compress/zstd"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 // Measuring an image before umoci unpacks it.
@@ -40,8 +42,10 @@ const (
 
 // measureLayers holds an image to --max-image-bytes, and refuses what umoci
 // cannot be trusted with. It returns the entries umoci will not reproduce.
-func measureLayers(ctx context.Context, tmpDir string, layers []layer, lim Limits) (skipped map[byte]int, err error) {
+// ignoresCase is about the file system umoci will write to.
+func measureLayers(ctx context.Context, tmpDir string, layers []layer, lim Limits, ignoresCase bool) (skipped map[byte]int, err error) {
 	m := newImageMeter(lim.MaxImageBytes)
+	m.ignoresCase = ignoresCase
 	zstdLayers := 0
 	for _, l := range layers {
 		if strings.HasSuffix(l.MediaType, "+zstd") {
@@ -75,6 +79,11 @@ type imageMeter struct {
 	links map[string]imageLink
 	below map[string]int // how many links are at or under a path
 	layer int
+
+	// Where case is ignored, "S" is the link "s" as well. spelled has the
+	// spelling of every path in below, by its folded form.
+	ignoresCase bool
+	spelled     map[string]string
 }
 
 type imageLink struct {
@@ -84,7 +93,8 @@ type imageLink struct {
 
 func newImageMeter(limit int64) *imageMeter {
 	return &imageMeter{remaining: limit, zstdWindow: maxZstdWindow,
-		skipped: map[byte]int{}, links: map[string]imageLink{}, below: map[string]int{}}
+		skipped: map[byte]int{}, links: map[string]imageLink{},
+		below: map[string]int{}, spelled: map[string]string{}}
 }
 
 // measureLayer takes what l expands to off m.remaining, and stops reading once
@@ -184,6 +194,9 @@ func (m *imageMeter) entry(hdr *tar.Header) error {
 		return err
 	}
 	name = dir + "/" + base
+	if err := m.checkSpelling(name); err != nil {
+		return err
+	}
 
 	var added int
 	m.previous, added = pathElements(m.previous, name)
@@ -199,6 +212,9 @@ func (m *imageMeter) entry(hdr *tar.Header) error {
 			name = dir
 		default:
 			name = dir + "/" + removed
+			if err := m.checkSpelling(name); err != nil {
+				return err
+			}
 		}
 		m.forget(name, m.layer) // what this layer has put there stays
 		return nil
@@ -211,11 +227,17 @@ func (m *imageMeter) entry(hdr *tar.Header) error {
 	m.forget(name, m.layer+1)
 	switch hdr.Typeflag {
 	case tar.TypeSymlink:
+		if len(hdr.Linkname) > maxPath {
+			return errors.New("its link target is longer than any path can be")
+		}
 		m.link(name, hdr.Linkname)
 	case tar.TypeLink:
 		// A hard link to a symlink is that symlink again, in another place.
 		dir, base := path.Split(path.Clean("/" + hdr.Linkname))
 		if dir, err = m.resolve(dir); err != nil {
+			return err
+		}
+		if err := m.checkSpelling(dir + "/" + base); err != nil {
 			return err
 		}
 		if l, ok := m.links[dir+"/"+base]; ok {
@@ -232,6 +254,9 @@ func (m *imageMeter) link(name, target string) {
 	m.links[name] = imageLink{target, m.layer}
 	for p := name; p != "/" && p != "."; p = path.Dir(p) {
 		m.below[p]++
+		if m.ignoresCase {
+			m.spelled[foldPath(p)] = p
+		}
 	}
 }
 
@@ -243,8 +268,41 @@ func (m *imageMeter) unlink(name string) {
 	for p := name; p != "/" && p != "."; p = path.Dir(p) {
 		if m.below[p]--; m.below[p] == 0 {
 			delete(m.below, p)
+			delete(m.spelled, foldPath(p))
 		}
 	}
+}
+
+// checkSpelling refuses a path that differs from that of a link, or of a
+// directory with links in it, only in ways the file system ignores. umoci would
+// go through the link where the meter sees another name. Files overwrite each
+// other in such an image, so it could not be unpacked faithfully here anyway.
+func (m *imageMeter) checkSpelling(p string) error {
+	if !m.ignoresCase {
+		return nil
+	}
+	if other, ok := m.spelled[foldPath(p)]; ok && other != p {
+		return fmt.Errorf("%q and %q are the same path on this file system, which ignores case", p, other)
+	}
+	return nil
+}
+
+// foldPath maps the spellings that a case-insensitive file system such as APFS
+// treats as one name to the same string. They also ignore Unicode composition.
+func foldPath(p string) string {
+	return norm.NFD.String(cases.Fold().String(norm.NFD.String(p)))
+}
+
+// dirIgnoresCase tries it out, since neither the operating system nor the path
+// tells: a Linux container can be writing to a folder on a Mac.
+func dirIgnoresCase(dir string) (bool, error) {
+	probe := filepath.Join(dir, "case-probe")
+	if err := os.WriteFile(probe, nil, 0600); err != nil {
+		return false, fmt.Errorf("probe the output file system: %w", err)
+	}
+	defer os.Remove(probe) //nolint:errcheck // the directory is scratch space
+	_, err := os.Lstat(filepath.Join(dir, "CASE-PROBE"))
+	return err == nil, nil
 }
 
 // forget drops the links at or under name that came before the given layer.
@@ -259,18 +317,20 @@ func (m *imageMeter) forget(name string, before int) {
 	}
 }
 
+// maxLinks is where umoci gives up too. maxPath is Linux's limit on a path.
+const maxPath, maxLinks = 4096, 255
+
 // resolve follows the image's own links in dir, inside the image, and returns
 // a path with no trailing slash: "" is the root. Paths longer than any system
 // accepts, and link chains that go nowhere, are refused; umoci fails on them.
 func (m *imageMeter) resolve(dir string) (string, error) {
-	const maxPath, maxSteps = 4096, 10_000
 	if len(m.links) == 0 {
 		return strings.TrimSuffix(path.Clean("/"+dir), "/"), nil
 	}
 	todo := strings.Split(dir, "/")
 	resolved := ""
-	for steps := 0; len(todo) > 0; steps++ {
-		if steps > maxSteps || len(resolved) > maxPath {
+	for followed := 0; len(todo) > 0; {
+		if followed > maxLinks || len(todo) > maxPath || len(resolved) > maxPath {
 			return "", errors.New("its path is too long or loops")
 		}
 		next := todo[0]
@@ -283,6 +343,9 @@ func (m *imageMeter) resolve(dir string) (string, error) {
 			continue
 		}
 		candidate := resolved + "/" + next
+		if err := m.checkSpelling(candidate); err != nil {
+			return "", err
+		}
 		l, ok := m.links[candidate]
 		if !ok {
 			resolved = candidate
@@ -291,6 +354,7 @@ func (m *imageMeter) resolve(dir string) (string, error) {
 		if path.IsAbs(l.target) {
 			resolved = ""
 		}
+		followed++
 		todo = append(strings.Split(l.target, "/"), todo...)
 	}
 	return resolved, nil

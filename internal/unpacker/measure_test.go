@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -130,5 +132,31 @@ func TestImageMeter_RefusesLinkLoops(t *testing.T) {
 	}
 	if err := m.entry(&tar.Header{Name: "a/f"}); err == nil || errors.Is(err, ErrLimit) {
 		t.Errorf("error = %v, want the loop refused", err)
+	}
+}
+
+// The meter must not cost more than what it guards against. A link that
+// contains itself grows with every step it is followed.
+func TestImageMeter_FollowingLinksIsCheap(t *testing.T) {
+	for name, target := range map[string]string{
+		"grows as it is followed": "s/" + strings.Repeat("a/", 20),
+		"longer than any path":    strings.Repeat("a/", 500_000),
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newImageMeter(1 << 40)
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			err := m.entry(&tar.Header{Name: "s", Typeflag: tar.TypeSymlink, Linkname: target})
+			if err == nil {
+				err = m.entry(&tar.Header{Name: "s/f"})
+			}
+			runtime.ReadMemStats(&after)
+			if err == nil {
+				t.Error("umoci cannot create this, so it should be refused")
+			}
+			if used := (after.TotalAlloc - before.TotalAlloc) >> 20; used > 32 {
+				t.Errorf("allocated %d MiB for two entries", used)
+			}
+		})
 	}
 }

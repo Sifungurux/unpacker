@@ -523,5 +523,24 @@ F35 to F38 share one commit, because the new `measure.go` is the fix for all of 
   images they are not, and it now says so.
 - Fixed: device nodes, which umoci replaces by empty files, are listed in `omitted`.
 - Open: a referrer skipped for having no subject is only logged (part of F15).
-- Open: on a case-insensitive file system, such as a Mac's, links whose names differ only in case are
-  counted separately although umoci sees one.
+- Raised to Medium and closed as F40: links on a case-insensitive file system.
+
+# Scan 5
+
+The automated review of the F35 to F38 commit found two problems in the new `measure.go`, so this scan
+is not clean whatever the independent reviewer reports.
+
+## F39: following links could exhaust memory · High · closed (introduced by F38)
+
+A link target may be 1 MiB, and one that contains itself grew each of up to 10,000 times it was
+followed. Two small tar entries allocated 16 GB here. Targets and pending paths are now limited to
+4,096 and links followed to 255, which is where umoci gives up.
+Test: `TestImageMeter_FollowingLinksIsCheap`.
+
+## F40: links hid directories where case is ignored · Medium · closed
+
+On a Mac, or in a container writing to a Mac's folder, `S/f` goes through the link `s`, and the
+measuring saw two names. Scan 4 filed this as Low; a limit that can be evaded is Medium by the
+rubric. The output file system is now tried out, and an image that spells the path of a link in two
+ways is refused there. Test: the "in another case" case of `TestCLI_SymlinksCannotHideDirectories`,
+which only runs on such a file system.
