@@ -630,7 +630,9 @@ Test: `TestCLI_ManifestSizeTimesLayersIsBounded`.
 ## F50: names of extended attributes were not counted · Medium · closed
 
 Only their values were charged to `--max-image-bytes`, and files can have thousands. The reviewer used
-113 MiB of disk under a limit of 1 MiB. Test: `TestCLI_AttributeNamesCountTowardsTheImageLimit`.
+113 MiB of disk under a limit of 1 MiB. Names are now charged, and 128 bytes for each attribute, which is what APFS
+took on top. Other file systems were not measured.
+Tests: `TestCLI_AttributeNamesCountTowardsTheImageLimit`, `TestImageMeter_ChargesWhatAttributesTake`.
 
 ## F51: umoci's memory for paths was not bounded · Medium · closed
 
@@ -643,6 +645,13 @@ Test: `TestImageMeter_BoundsThePathsUmociRemembers`.
 Found by the automated review of F49. It measured the manifest after normalising, which drops what a
 later duplicate key overwrites, while the library parses the one the registry sent.
 Test: the "large until parsed" case of `TestCLI_ManifestSizeTimesLayersIsBounded`.
+
+## Low, left open
+
+- On a file system that ignores case, a directory that once held a link still counts as holding one after
+  the link is deleted, so another spelling of it is refused (since F48). Fails closed.
+- The limits on memory have no flags: 256 MiB for links, 1 GiB for a layer's paths, 64 MiB for manifest
+  size times layers, 1,000 layers, 2 GiB for zstd. An honest image that is over one cannot be unpacked.
 
 ## Where this ends
 

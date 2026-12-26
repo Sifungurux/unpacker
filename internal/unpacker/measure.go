@@ -35,6 +35,10 @@ import (
 // file system block, so that millions of empty ones count for something too.
 const entryCost = 4096
 
+// attributeCost is the same for an extended attribute. Measured on APFS, where
+// 480,000 of them with 110 character names took 113 MiB.
+const attributeCost = 128
+
 // What umoci may hold in zstd decoders. It never frees one until it exits, so
 // all of an image's layers share this. Besides its window, each costs a little
 // for buffers.
@@ -208,7 +212,7 @@ func (m *imageMeter) entry(hdr *tar.Header) error {
 	}
 	m.remaining -= int64(len(hdr.Name) + len(hdr.Linkname))
 	for k, v := range hdr.PAXRecords { // extended attributes, mostly
-		m.remaining -= int64(len(k) + len(v))
+		m.remaining -= int64(len(k) + len(v) + attributeCost)
 	}
 	// Before anything takes them apart. Nothing this long can be created.
 	if len(hdr.Name) > maxPath || len(hdr.Linkname) > maxPath {

@@ -350,3 +350,18 @@ func TestImageMeter_BoundsThePathsUmociRemembers(t *testing.T) {
 		t.Errorf("error = %v after 1.1 GB of paths in one layer, want a limit error", err)
 	}
 }
+
+func TestImageMeter_ChargesWhatAttributesTake(t *testing.T) {
+	hdr := &tar.Header{Name: "f", PAXRecords: map[string]string{}}
+	for i := range 6000 {
+		hdr.PAXRecords[fmt.Sprintf("SCHILY.xattr.user.%05d%s", i, strings.Repeat("n", 100))] = "v"
+	}
+	m := newImageMeter(1 << 40)
+	if err := m.entry(hdr); err != nil {
+		t.Fatal(err)
+	}
+	const onDisk = 113 << 20 / 80 // 80 such files took 113 MiB on APFS
+	if charged := 1<<40 - m.remaining; charged < onDisk {
+		t.Errorf("charged %d bytes for what takes %d", charged, onDisk)
+	}
+}
