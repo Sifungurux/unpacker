@@ -621,7 +621,7 @@ func measureLayer(ctx context.Context, tmpDir string, l layer, remaining *int64)
 		defer gz.Close()
 		stream = gz
 	case strings.HasSuffix(l.MediaType, ".tar+zstd"):
-		zr, err := zstd.NewReader(f)
+		zr, err := newZstdReader(f)
 		if err != nil {
 			return fmt.Errorf("open zstd: %w", err)
 		}
@@ -668,6 +668,13 @@ func pathElements(previous []string, name string) (path []string, added int) {
 		shared++
 	}
 	return path, len(path) - shared
+}
+
+// newZstdReader caps the window, which is memory the decoder allocates because
+// a frame header says so: up to 512 MiB for a blob of a few KiB. 128 MiB is
+// what the zstd tool needs at its highest level.
+func newZstdReader(r io.Reader) (*zstd.Decoder, error) {
+	return zstd.NewReader(r, zstd.WithDecoderMaxWindow(128<<20))
 }
 
 func runUmoci(ctx context.Context, tmpDir, imageDir string) error {
@@ -829,7 +836,7 @@ func tarStream(r io.Reader) (io.Reader, func(), error) {
 		}
 		return gz, func() { gz.Close() }, nil
 	case compressionZstd:
-		zr, err := zstd.NewReader(br)
+		zr, err := newZstdReader(br)
 		if err != nil {
 			return nil, nil, fmt.Errorf("open zstd: %w", err)
 		}

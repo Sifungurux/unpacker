@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // One name creates every directory on the way to it.
@@ -54,5 +56,24 @@ func TestUnpack_FirstFileDoesNotDecideTheRoute(t *testing.T) {
 	// Both layers claim to be archives and one is not, so this is an error.
 	if err := Unpack(context.Background(), cfg); err == nil {
 		t.Error("an archive was published without being unpacked, and reported as success")
+	}
+}
+
+// The window is memory the decoder allocates because a header said so.
+func TestTarStream_RefusesAHugeZstdWindow(t *testing.T) {
+	var buf bytes.Buffer
+	w, err := zstd.NewWriter(&buf, zstd.WithWindowSize(zstd.MaxWindowSize), zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write(tarOf(t, 1, []byte("x"))) //nolint:errcheck // in memory
+	w.Flush()                         //nolint:errcheck // so the header states a window and not a size
+	w.Close()
+	src := filepath.Join(t.TempDir(), "x.tar.zst")
+	if err := os.WriteFile(src, buf.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ExtractTar(context.Background(), src, t.TempDir(), Limits{}); !errors.Is(err, zstd.ErrWindowSizeExceeded) {
+		t.Errorf("error = %v, want the window refused", err)
 	}
 }

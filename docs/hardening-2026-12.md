@@ -294,3 +294,42 @@ the release would let it vouch for itself. Also corrected: the documented `cosig
 refused unless `COSIGN_EXPERIMENTAL=1` is set, in the README and in unpacker's own error message; and
 the README said a referrer failure leaves `image/` populated, which stopped being true in v0.9.0.
 Checked by re-reading each cited line and by grepping for the old claims.
+
+# Scan 1
+
+Tools: go vet, staticcheck, gosec, govulncheck, semgrep (p/golang, p/github-actions, p/dockerfile),
+and a hand review of every non-test file. The tools found nothing exploitable; all of the following
+came from the hand review. Each test below failed before its fix and passes after.
+
+## F22: an attestation passed as a signature · High · closed
+
+An SBOM or provenance attestation is the same bundle type, by the same identity, over the same digest.
+Unpacker accepted any of them, so an image that CI had scanned and *not* signed verified, even if the
+attestation said the scan failed. `cosign verify` accepts only its `sign/v1` predicate
+(`cmd/cosign/cli/verify/verify.go`, v3.1.7); now so does unpacker. Seen on a real image: Chainguard's
+`static` carries three attestations beside its signature.
+Test: `TestVerify_AnAttestationIsNotASignature`.
+
+**Behaviour change.** An image with only attestations, such as GitHub build provenance, no longer verifies.
+
+## F23: implied directories escaped `--max-entries` · High · closed
+
+One tar entry creates every directory in its name. 20 entries made 4,041 paths under a limit of 20,
+and the ratio grows with the path length. The first commit review found this in `measureLayer`; the
+same flaw was in `extractTar`. Test: `TestExtractTar_CountsImpliedDirectories`.
+
+## F24: the first file name decided whether anything was unpacked · Medium · closed
+
+Routing looked at whichever file in `tmp/` sorts first. A layer titled `!readme` made a matching chart
+get copied unopened, with exit 0. Layers left out by `--mediatype` are now also logged.
+Test: `TestUnpack_FirstFileDoesNotDecideTheRoute`.
+
+## F25: a zstd header could claim 512 MiB of memory · Low · closed
+
+Window capped at 128 MiB. umoci is covered too, since layers are measured first.
+Test: `TestTarStream_RefusesAHugeZstdWindow`.
+
+## Keyless verification, end to end
+
+Until now only unit-tested. Run against `ghcr.io/sigstore/cosign/cosign:v3.1.7`: right identity and
+issuer, exit 0 with `verified: true`; wrong identity, or wrong issuer, exit 4 and no `image/`.
