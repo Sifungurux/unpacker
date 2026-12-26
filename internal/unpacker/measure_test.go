@@ -328,3 +328,25 @@ func TestImageMeter_ReplacingLinksIsCheap(t *testing.T) {
 		})
 	}
 }
+
+// umoci remembers every path of a layer until it is done with that layer.
+func TestImageMeter_BoundsThePathsUmociRemembers(t *testing.T) {
+	m := newImageMeter(1 << 40)
+	dir := strings.Repeat(strings.Repeat("d", 200)+"/", 19)
+	files := func(n int) (err error) {
+		for i := 0; err == nil && i < n; i++ {
+			err = m.entry(&tar.Header{Name: fmt.Sprintf("%s%d", dir, i)})
+		}
+		return err
+	}
+	for range 3 { // it starts afresh for every layer
+		m.beginLayer()
+		if err := files(50_000); err != nil {
+			t.Fatalf("refused 200 MB of paths in a layer: %v", err)
+		}
+	}
+	m.beginLayer()
+	if err := files(300_000); !errors.Is(err, ErrLimit) {
+		t.Errorf("error = %v after 1.1 GB of paths in one layer, want a limit error", err)
+	}
+}

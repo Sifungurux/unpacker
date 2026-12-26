@@ -631,3 +631,16 @@ Test: `TestCLI_ManifestSizeTimesLayersIsBounded`.
 
 Only their values were charged to `--max-image-bytes`, and files can have thousands. The reviewer used
 113 MiB of disk under a limit of 1 MiB. Test: `TestCLI_AttributeNamesCountTowardsTheImageLimit`.
+
+## F51: umoci's memory for paths was not bounded · Medium · closed
+
+umoci remembers every path of a layer, at about 2.5 times its length. Up to the 10 GiB limit that could be
+several GB. A layer whose paths would take over 1 GiB is now refused.
+Test: `TestImageMeter_BoundsThePathsUmociRemembers`.
+
+## Where this ends
+
+Six scans were the limit, and none of them was clean, so the stop condition is not met. F47 to F51 have
+their own tests and a green gate, but no independent reviewer has looked at the fixes. Most findings
+since scan 4 were in `measure.go`, which has to predict what umoci does. Limits inside umoci, or
+unpacking images without it, would remove the need to.

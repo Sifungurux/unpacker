@@ -88,6 +88,7 @@ type imageMeter struct {
 	under map[string]int
 	last  int // the number of the newest link
 	lower int // the same, when this layer began
+	paths int // roughly the bytes umoci takes to remember this layer's paths
 	kept  int // roughly the bytes ever put in these maps, which do not shrink
 
 	// Where case is ignored, "S" is the link "s" as well. spelled has how every
@@ -163,7 +164,7 @@ func (m *imageMeter) measureLayer(ctx context.Context, tmpDir string, l layer) e
 }
 
 func (m *imageMeter) beginLayer() {
-	m.lower, m.previous = m.last, nil
+	m.lower, m.previous, m.paths = m.last, nil, 0
 }
 
 func (m *imageMeter) measureTar(ctx context.Context, tr *tar.Reader) error {
@@ -194,6 +195,10 @@ func (m *imageMeter) measureTar(ctx context.Context, tr *tar.Reader) error {
 // MiB. --max-image-bytes does not do for this: it is meant for a disk. mapEntry
 // is about what an entry in links, or in under and spelled, takes.
 const maxKept, mapEntry = 256 << 20, 200
+
+// maxPaths is how much umoci may remember of a layer. A million files with paths
+// of 200 characters fit.
+const maxPaths = 1 << 30
 
 // entry charges one tar entry, content aside, and keeps track of what it does
 // to the links. The steps are those of UnpackEntry in umoci's oci/layer.
@@ -227,6 +232,11 @@ func (m *imageMeter) entry(hdr *tar.Header) error {
 	var added int
 	m.previous, added = pathElements(m.previous, name)
 	m.remaining -= int64(added) * entryCost
+	// Measured with umoci 0.6.0: 2.1 KB for a path of 800 characters.
+	m.paths += 3*len(name) + added*mapEntry
+	if m.paths > maxPaths {
+		return limitErrorf("the paths in this layer take umoci more than %d bytes to keep track of", maxPaths)
+	}
 
 	if removed, ok := strings.CutPrefix(base, ".wh."); ok {
 		switch removed {
