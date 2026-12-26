@@ -369,7 +369,8 @@ unpacker --verify-cosign-key ./cosign.pub -o ./out registry.corp/app:v1
 
 Signatures are discovered **through the OCI 1.1 referrers API only** — what
 `cosign sign --registry-referrers-mode oci-1-1` attaches. cosign refuses that mode
-unless `COSIGN_EXPERIMENTAL=1` is set. Where a registry has
+unless `COSIGN_EXPERIMENTAL=1` is set. Only signatures count: an SBOM or provenance
+attestation by the same identity does not verify an image, as with `cosign verify`. Where a registry has
 no referrers API, oras reads the OCI 1.1 fallback tag, so that case works too.
 
 Two things are deliberately not consulted, and both fail closed rather than

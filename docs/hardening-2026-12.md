@@ -333,3 +333,63 @@ Test: `TestTarStream_RefusesAHugeZstdWindow`.
 
 Until now only unit-tested. Run against `ghcr.io/sigstore/cosign/cosign:v3.1.7`: right identity and
 issuer, exit 0 with `verified: true`; wrong identity, or wrong issuer, exit 4 and no `image/`.
+
+## Scanner triage, scan 1
+
+| Tool | Hit | Verdict |
+|---|---|---|
+| gosec G402, semgrep missing-ssl-minversion | `InsecureSkipVerify` in `pullWithCrane` | What `--insecure` asks for; annotated in the code. Go's default minimum is already TLS 1.2 |
+| gosec G122 | `Chmod` in `RemoveTree`'s walk | Needs a local process swapping paths mid-walk; the registry cannot. Links are not followed, which is tested |
+| gosec G204 | `umoci` via `exec` | Fixed program name, no shell, and the arguments are paths unpacker built |
+| gosec G304 | file opens from variables | Paths from flags, or from `parseLayers`, which validates them |
+| gosec G301, G302, G306 | 0755 and 0644 modes | Output is meant to be read by other tools. No secrets are written |
+| gosec G104 | unhandled errors | Clean-up on paths already returning an error |
+| staticcheck SA1019 | deprecated `NewSignedEntityVerifier` | Replaced by `NewVerifier` in F22 |
+
+## F26: old signatures are refused on a Rekor v1 cluster without a TSA · Low · NOT fixed, needs a decision
+
+Fails closed, so it is not a hole, but verification does not work there. With no timestamp authority
+`observerOptions` checks the certificate against the current time, and Fulcio certificates live for
+ten minutes. Rekor v1 does attest a time, and sigstore-go discards it unless asked.
+**Proof.** The public trusted root with its timestamp authorities removed, against the real
+`cosign:v3.1.7` signature, whose log entry carries an inclusion promise: exit 4, "leaf certificate
+verification failed". With the authorities present: exit 0. The unit tests only ever verify a
+signature seconds after making it.
+
+**Recommendation.** Try `WithIntegratedTimestamps(1)` first, as cosign does, and keep the current-time
+check as the second attempt so Rekor v2 behaves as it does now. About 15 lines. Not done here because
+it makes the gate accept signatures it refuses today, and that is the owner's call. The public
+instance is unaffected.
+
+## F13 (ledger D7): routing from the manifest or from disk · recommendation only
+
+| Option | Cost |
+|---|---|
+| a. Leave it | None. F24 removed the way a registry could steer it |
+| b. Let `Pull` return which client ran (artifact or image) and route on that | Small, but `Unpack` stops working on a directory alone, which its tests rely on |
+| c. Route on each layer's media type | A redesign. Breaks single-file artifacts with generic types |
+
+**Pick: b, as its own change.** `Pull` already knows the answer and throws it away. Not urgent now that F24 is closed.
+
+## F14 (ledger D17): notation · recommendation only
+
+| Option | Cost |
+|---|---|
+| a. Close as not needed | None, if nothing you pull is signed with notation |
+| b. Add notation-go | A second trust model, policy format and dependency tree in the most sensitive code here |
+
+**Pick: a, unless you have a notation-signed source.** One relevant fact from this pass: the public
+`stefanprodan` podinfo chart and image carry notation signatures, so Flux-ecosystem artifacts do use it.
+If you gate on those, b is justified. Today such an artifact is refused under a cosign flag, never passed.
+
+## F15 (ledger D18): referrers with no `subject` · recommendation only
+
+| Option | Cost |
+|---|---|
+| a. Keep skipping with a warning | A consumer reading only `result.json` cannot see that something was skipped |
+| b. Reject | One odd referrer fails every pull that asks for referrers |
+| c. Skip, and list it in `result.json` | A new field |
+
+**Pick: a until the registries have been probed, then b.** Verification is not affected: a skipped
+bundle is never verified. The probe of Harbor, ECR, Artifact Registry, Docker Hub and ghcr.io was not
+done; it needs accounts, and the driver makes it a separate task.
