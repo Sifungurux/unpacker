@@ -402,6 +402,7 @@ func extractTar(ctx context.Context, tarPath, destDir string, lim Limits) (total
 	cleanDest := filepath.Clean(destDir) + string(os.PathSeparator)
 
 	skipped := map[byte]int{}
+	var previous []string
 
 	for {
 		hdr, err := tr.Next()
@@ -412,7 +413,9 @@ func extractTar(ctx context.Context, tarPath, destDir string, lim Limits) (total
 			return total, entries, fmt.Errorf("read tar entry: %w", err)
 		}
 
-		entries++
+		var added int
+		previous, added = pathElements(previous, hdr.Name)
+		entries += added
 		if entries > lim.MaxEntries {
 			return total, entries, limitErrorf("archive has more than %d entries (--max-entries)", lim.MaxEntries)
 		}
@@ -625,16 +628,9 @@ func measureLayer(ctx context.Context, tmpDir string, l layer, remaining *int64)
 		if err != nil {
 			return fmt.Errorf("read tar entry: %w", err)
 		}
-		// A name creates its missing parents too, so each component not shared
-		// with the entry before is charged. Archives list siblings together,
-		// which keeps this close to the real count without remembering paths.
-		path := strings.Split(filepath.Clean("/" + hdr.Name)[1:], "/")
-		shared := 0
-		for shared < len(path)-1 && shared < len(previous) && path[shared] == previous[shared] {
-			shared++
-		}
-		previous = path
-		*remaining -= int64(len(path)-shared) * entryCost
+		var added int
+		previous, added = pathElements(previous, hdr.Name)
+		*remaining -= int64(added) * entryCost
 		for _, v := range hdr.PAXRecords {
 			*remaining -= int64(len(v))
 		}
@@ -645,6 +641,20 @@ func measureLayer(ctx context.Context, tmpDir string, l layer, remaining *int64)
 		*remaining -= n
 	}
 	return nil
+}
+
+// pathElements splits an entry's name, and counts what the entry adds: itself,
+// and the parent directories it does not share with the previous entry, since
+// extracting it creates those too. Archives list siblings together, so this is
+// close to the real count without remembering every path. It can count a
+// directory twice in an archive that jumps around, never too few.
+func pathElements(previous []string, name string) (path []string, added int) {
+	path = strings.Split(filepath.Clean("/" + name)[1:], "/")
+	shared := 0
+	for shared < len(path)-1 && shared < len(previous) && path[shared] == previous[shared] {
+		shared++
+	}
+	return path, len(path) - shared
 }
 
 func runUmoci(ctx context.Context, tmpDir, imageDir string) error {
