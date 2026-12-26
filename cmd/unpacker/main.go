@@ -181,7 +181,7 @@ func rootCmd() *cobra.Command {
 			// publishes image/ by renaming a staging directory, so a refused
 			// signature must be refused before that happens.
 			if verifyCfg.Requested() {
-				record, verifyErr := unpacker.Verify(cfg, trust, resolved, result)
+				record, verifyErr := unpacker.Verify(ctx, cfg, trust, resolved, result)
 				result.Verification = record
 				if verifyErr != nil {
 					return fail("verify", verifyErr)
@@ -218,7 +218,7 @@ func rootCmd() *cobra.Command {
 	cmd.Flags().Int64Var(&maxImageBytes, "max-image-bytes", unpacker.DefaultMaxImageBytes,
 		"Maximum bytes a container image may expand to, counting 4 KiB per entry")
 	cmd.Flags().Int64Var(&maxManifestBytes, "max-manifest-bytes", unpacker.DefaultMaxManifestBytes,
-		"Maximum bytes in one manifest or image config")
+		"Maximum bytes in one manifest, image config or signature bundle")
 	cmd.Flags().IntVar(&maxReferrers, "max-referrers", unpacker.DefaultMaxReferrers,
 		"Maximum number of referrers to download for one image")
 	cmd.Flags().DurationVar(&timeout, "timeout", 10*time.Minute,

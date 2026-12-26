@@ -401,3 +401,44 @@ the oras client's does not. oras-go 2.7.1 covers it: it rejects a plain HTTP tok
 redirect to one, from a TLS registry, and drops the credentials when a request is redirected to
 another origin. `TestNewOrasRepository_TLSRegistryCannotSendCredentialsToHTTP` passes with no code
 change, and is kept to catch an upgrade that stops doing this.
+
+# Scan 2
+
+An independent review by a fresh agent that was not shown this ledger. It found four things above Low
+that scan 1 missed. Each was reproduced here with new tests in `cmd/unpacker/lying_registry_test.go`,
+which failed before the fix and pass after it.
+
+## F27: a pinned index could deliver any image · High · closed
+
+go-containerregistry 0.22.1 trusts the `Docker-Content-Digest` header in place of the hash when a
+manifest is served as signed schema 1. For the entry of an index it then uses the index's media type,
+so the forged bytes pass as an ordinary image. A registry could serve anything for
+`repo@sha256:<index>`, exit 0. With `--verify-*` the substitute still needed a valid signature, which
+an older image by the same signer has. The header is now dropped, so the body is always hashed.
+Test: `TestCLI_PinnedIndexCannotBeGivenAnotherImage`. This is an upstream bug and worth reporting there.
+
+## F28: a hostile signature bundle exhausted memory · High · closed
+
+A bundle was read and parsed before anything about it was verified, bounded only by
+`--max-file-bytes`. The review measured 1.3 GiB of heap for a 28 MiB bundle, past `--timeout`. Bundles
+over `--max-manifest-bytes` are skipped, and the deadline is checked between bundles.
+Test: `TestCLI_OversizedBundleIsNotParsed`.
+
+## F29: a mislabelled index unpacked to an empty success · Medium · closed
+
+No digest covers the content type. A signed index served as a manifest gave an empty `image/`, exit 0
+and `verified: true`. A manifest with no layers is now an error.
+Test: `TestCLI_MislabelledIndexIsNotAnEmptyArtifact`.
+
+## F30: `--platform` was ignored without an index · Medium · closed
+
+Asked for arm64, a registry could answer with a lone amd64 image. The image's own config is now checked. One that
+names no platform gets a warning: an unsigned image can claim any platform, and a signed one cannot be edited.
+Test: `TestCLI_PlatformIsCheckedWithoutAnIndex`.
+
+## Low, from the same review
+
+- Fixed: the copy path now warns about layers that do not match `--mediatype`.
+- Open: referrer `annotations` in `result.json` come from the listing, which no digest covers.
+- Open, unproven: umoci may read past the end of the tar, where a second zstd frame would escape the
+  128 MiB window cap. The library's own 512 MiB cap still applies.

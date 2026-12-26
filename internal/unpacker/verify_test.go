@@ -120,7 +120,7 @@ func resolveAndVerify(cfg *Config, resolvedDigest string, result *Result) (*Veri
 	if err != nil {
 		return cfg.Verify.Record(), err
 	}
-	return Verify(cfg, trust, resolvedDigest, result)
+	return Verify(context.Background(), cfg, trust, resolvedDigest, result)
 }
 
 // The Rekor v1 path, where the log's inclusion promise supplies an integrated

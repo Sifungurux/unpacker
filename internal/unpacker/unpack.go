@@ -266,6 +266,9 @@ func unpackInto(ctx context.Context, cfg *Config, imageDir string) error {
 		return runUmoci(ctx, tmpDir, imageDir)
 	}
 
+	if n := len(layers) - len(allowed); n > 0 {
+		log.Printf("warning: %d of %d layers do not match --mediatype; none is an archive, so all are copied as they are", n, len(layers))
+	}
 	return CopyFiles(ctx, tmpDir, imageDir, lim)
 }
 

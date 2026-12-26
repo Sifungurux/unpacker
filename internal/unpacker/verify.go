@@ -270,16 +270,16 @@ func observerOptions(tm root.TrustedMaterial) ([]verify.VerifierOption, string, 
 // bundles are the sigstore bundles FetchReferrers already wrote to disk. Every
 // one of them has been digest-verified against its descriptor and checked to
 // name resolvedDigest as its subject before it gets here.
-func Verify(cfg *Config, trust *Trust, resolvedDigest string, result *Result) (*Verification, error) {
+func Verify(ctx context.Context, cfg *Config, trust *Trust, resolvedDigest string, result *Result) (*Verification, error) {
 	rec := cfg.Verify.Record()
-	err := verifyBundles(cfg, trust, resolvedDigest, result, rec)
+	err := verifyBundles(ctx, cfg, trust, resolvedDigest, result, rec)
 	if err != nil {
 		rec.Error = err.Error()
 	}
 	return rec, err
 }
 
-func verifyBundles(cfg *Config, trust *Trust, resolvedDigest string, result *Result, rec *Verification) error {
+func verifyBundles(ctx context.Context, cfg *Config, trust *Trust, resolvedDigest string, result *Result, rec *Verification) error {
 	rec.TrustSource = trust.source
 	subject, err := digest.Parse(resolvedDigest)
 	if err != nil {
@@ -299,7 +299,19 @@ func verifyBundles(cfg *Config, trust *Trust, resolvedDigest string, result *Res
 	}
 
 	var lastErr error
+	maxBundle := cfg.Limits.withDefaults().MaxManifestBytes
 	for _, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Nothing about a bundle is verified until it has been parsed, and that
+		// takes about 50 times its size in memory. Skipped rather than fatal: a
+		// large SBOM attestation may well sit beside the signature.
+		if fi, err := os.Stat(path); err == nil && fi.Size() > maxBundle {
+			lastErr = limitErrorf("bundle %s is %d bytes, over the limit of %d (--max-manifest-bytes)",
+				filepath.Base(path), fi.Size(), maxBundle)
+			continue
+		}
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			return fmt.Errorf("read signature bundle %s: %w", path, err)

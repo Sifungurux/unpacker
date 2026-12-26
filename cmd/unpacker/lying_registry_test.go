@@ -181,3 +181,23 @@ func TestCLI_PlatformIsCheckedWithoutAnIndex(t *testing.T) {
 		t.Errorf("the right platform should work: %v", err)
 	}
 }
+
+// Parsing a bundle takes about 50 times its size in memory, and it is parsed
+// before anything about it has been verified.
+func TestCLI_OversizedBundleIsNotParsed(t *testing.T) {
+	r := newLyingRegistry(t)
+	manifest := r.image("amd64", "good")
+	_, key := signWithKey(t, manifest)
+	r.attach(manifest, []byte(`{"mediaType":"`+bundleType+`","verificationMaterial":{"tlogEntries":[`+
+		strings.Repeat("{},", 2_000_000)+`{}]}}`))
+	r.content["manifests/v1"] = served{contentType: ocispec.MediaTypeImageManifest, body: manifest}
+	out := t.TempDir()
+	err := runCLI("-p", "-k", "-o", out, "--verify-cosign-key", key, r.addr+"/a:v1")
+	assertNoImage(t, out, err)
+	if err == nil || !strings.Contains(err.Error(), "--max-manifest-bytes") {
+		t.Errorf("error = %v, want the size refused", err)
+	}
+	if code := unpacker.ExitCode(err); code != unpacker.ExitVerification {
+		t.Errorf("exit code = %d, want %d", code, unpacker.ExitVerification)
+	}
+}
