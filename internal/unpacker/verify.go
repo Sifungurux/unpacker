@@ -29,6 +29,10 @@ import (
 // pushed that way reads as absent — a refused pull rather than a false pass.
 const CosignBundleArtifactType = "application/vnd.dev.sigstore.bundle.v0.3+json"
 
+// cosignSignPredicateType is what cosign v3 puts in the statement it signs for
+// an image, as opposed to an attestation about one.
+const cosignSignPredicateType = "https://sigstore.dev/cosign/sign/v1"
+
 // VerifyConfig is the verification half of Config. The zero value means no
 // verification was requested, which must stay distinguishable from "verified"
 // all the way out to result.json.
@@ -204,7 +208,7 @@ func publicKeyMaterial(path string) (root.TrustedMaterial, error) {
 }
 
 // observerOptions decides where a signature's *time* comes from, which cannot
-// be left implicit: NewSignedEntityVerifier refuses to construct without at
+// be left implicit: NewVerifier refuses to construct without at
 // least one source.
 //
 // Rekor v2 is the case that shapes this. sigstore-go takes an integrated
@@ -361,7 +365,7 @@ func ResolveTrust(ctx context.Context, v VerifyConfig) (*Trust, error) {
 	if err != nil {
 		return nil, err
 	}
-	verifier, err := verify.NewSignedEntityVerifier(tm, verifierOpts...)
+	verifier, err := verify.NewVerifier(tm, verifierOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("build verifier: %w", err)
 	}
@@ -391,7 +395,18 @@ func newSignatureVerifier(trust *Trust, subject digest.Digest) (*signatureVerifi
 }
 
 func (s *signatureVerifier) verifyEntity(se verify.SignedEntity) (*verify.VerificationResult, error) {
-	return s.verifier.Verify(se, s.policy)
+	res, err := s.verifier.Verify(se, s.policy)
+	if err != nil {
+		return nil, err
+	}
+	// Attestations are the same type of bundle, by the same identity, over the
+	// same digest. They say something about an image, which may well be that it
+	// failed a scan; only this predicate says "I signed it". cosign verify
+	// draws the same line. Without a statement it is a plain signature.
+	if res.Statement != nil && res.Statement.PredicateType != cosignSignPredicateType {
+		return nil, fmt.Errorf("it is an attestation of type %q, not a signature", res.Statement.PredicateType)
+	}
+	return res, nil
 }
 
 // observedTimestamp names where the verified time actually came from. An empty
@@ -440,9 +455,8 @@ func policyOptions(v VerifyConfig) ([]verify.PolicyOption, error) {
 	if v.CosignKeyPath != "" {
 		return []verify.PolicyOption{verify.WithKey()}, nil
 	}
-	// Both are regexes: an exact identity is just an anchored one, and
-	// requiring the caller to say so keeps a bare substring from matching more
-	// than they meant.
+	// The issuer is matched exactly. The identity is a regex and is not anchored
+	// for the caller: "myorg" matches anywhere, so the README anchors its own.
 	id, err := verify.NewShortCertificateIdentity(v.CosignOIDCIssuer, "", "", v.CosignIdentity)
 	if err != nil {
 		return nil, fmt.Errorf("build certificate identity: %w", err)
