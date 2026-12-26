@@ -154,6 +154,7 @@ type downloadBudget struct {
 	maxFile     int64
 	maxManifest int64
 	remaining   int64
+	retained    int64 // registry-supplied text kept in memory for the whole run
 }
 
 func newDownloadBudget(lim Limits) *downloadBudget {
@@ -190,6 +191,21 @@ func (b *downloadBudget) chargeMetadata(desc ocispec.Descriptor) error {
 			desc.Digest, desc.Size, b.maxManifest)
 	}
 	return b.charge(desc)
+}
+
+// retain charges text that outlives the document it came in. Documents are
+// bounded one at a time; what is kept from each of them adds up.
+func (b *downloadBudget) retain(texts ...string) error {
+	if b == nil {
+		return nil
+	}
+	for _, s := range texts {
+		b.retained += int64(len(s))
+	}
+	if b.retained > b.maxManifest {
+		return limitErrorf("referrers carry more than %d bytes of types and annotations (--max-manifest-bytes)", b.maxManifest)
+	}
+	return nil
 }
 
 // fetchBlobToFile writes the blob described by desc to destPath, hashing it in

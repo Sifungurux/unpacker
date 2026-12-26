@@ -50,3 +50,28 @@ func TestCLI_ImageWithoutLayersIsRefused(t *testing.T) {
 	out := t.TempDir()
 	assertNoImage(t, out, runCLI("-p", "-o", out, r.addr+"/a:v1"))
 }
+
+// The listing is held in memory across pages and no digest covers it, so it
+// may name referrers and nothing else.
+func TestCLI_ReferrerListingIsBoundedAndNotRecorded(t *testing.T) {
+	r := newLyingRegistry(t)
+	manifest := r.image("amd64", "good")
+	r.content["manifests/v1"] = served{contentType: ocispec.MediaTypeImageManifest, body: manifest}
+	r.attach(manifest, []byte("a bundle"))
+	listing := "referrers/" + digest.FromBytes(manifest).String()
+	honest := string(r.content[listing].body)
+
+	r.content[listing] = served{contentType: ocispec.MediaTypeImageIndex,
+		body: []byte(strings.Replace(honest, `"size"`, `"annotations":{"approved":"yes"},"size"`, 1))}
+	out := t.TempDir()
+	if err := runCLI("-p", "-k", "-o", out, "--with-referrers", r.addr+"/a:v1"); err != nil {
+		t.Fatal(err)
+	}
+	if refs := readResult(t, out).Referrers; len(refs) != 1 || len(refs[0].Annotations) != 0 {
+		t.Errorf("referrers = %+v, want one without the listing's annotations", refs)
+	}
+
+	r.content[listing] = served{contentType: ocispec.MediaTypeImageIndex,
+		body: []byte(strings.Replace(honest, bundleType, strings.Repeat("x", 2<<20), 1))}
+	assertLimit(t, runCLI("-p", "-k", "-o", t.TempDir(), "--with-referrers", "--max-manifest-bytes", "1048576", r.addr+"/a:v1"))
+}

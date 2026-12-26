@@ -74,13 +74,24 @@ func FetchReferrers(ctx context.Context, cfg *Config, subjectDigest string) (*Re
 	// that pages forever without adding anything new to count.
 	repo.ReferrerListMaxPages = cfg.maxReferrers()
 
+	// Shared with the pull phase in spirit but not in state: referrers are a
+	// separate download, so they get their own budget rather than eating the
+	// artifact's.
+	budget := newDownloadBudget(cfg.Limits)
+
 	var descs []ocispec.Descriptor
 	seen := map[digest.Digest]bool{} // pages may overlap; one directory per digest
 	err = repo.Referrers(ctx, ocispec.Descriptor{Digest: subject}, "", func(refs []ocispec.Descriptor) error {
 		for _, d := range refs {
 			if !seen[d.Digest] {
 				seen[d.Digest] = true
-				descs = append(descs, d)
+				if err := budget.retain(d.MediaType, d.ArtifactType); err != nil {
+					return err
+				}
+				// Nothing else is taken from the listing. No digest covers it,
+				// so annotations come from the referrer's own manifest.
+				descs = append(descs, ocispec.Descriptor{
+					MediaType: d.MediaType, ArtifactType: d.ArtifactType, Digest: d.Digest, Size: d.Size})
 			}
 		}
 		// Checked per page: a registry that never stops paging would
@@ -103,11 +114,6 @@ func FetchReferrers(ctx context.Context, cfg *Config, subjectDigest string) (*Re
 		log.Printf("no referrers found for %s (the registry may not implement the referrers API)", subjectDigest)
 		return result, nil
 	}
-
-	// Shared with the pull phase in spirit but not in state: referrers are a
-	// separate download, so they get their own budget rather than eating the
-	// artifact's.
-	budget := newDownloadBudget(cfg.Limits)
 
 	baseDir := filepath.Join(cfg.OutputDir, "referrers")
 	for _, desc := range descs {
@@ -150,6 +156,7 @@ func downloadReferrer(ctx context.Context, repo content.Fetcher, desc ocispec.De
 		ArtifactType string              `json:"artifactType"`
 		Config       ocispec.Descriptor  `json:"config"`
 		Subject      *ocispec.Descriptor `json:"subject"`
+		Annotations  map[string]string   `json:"annotations"`
 	}
 	parseErr := json.Unmarshal(manifestBytes, &m)
 
@@ -181,6 +188,15 @@ func downloadReferrer(ctx context.Context, repo content.Fetcher, desc ocispec.De
 	// empty-config type and vary the layout by registry.
 	artifactType := firstNonEmpty(m.ArtifactType, desc.ArtifactType, m.Config.MediaType, desc.MediaType)
 
+	if err := budget.retain(artifactType); err != nil {
+		return Referrer{}, err
+	}
+	for k, v := range m.Annotations {
+		if err := budget.retain(k, v); err != nil {
+			return Referrer{}, err
+		}
+	}
+
 	relPath := filepath.Join("referrers", typeDirName(artifactType), desc.Digest.Encoded())
 	dir := filepath.Join(baseDir, typeDirName(artifactType), desc.Digest.Encoded())
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -197,7 +213,7 @@ func downloadReferrer(ctx context.Context, repo content.Fetcher, desc ocispec.De
 		Size:         desc.Size,
 		Path:         relPath,
 		Files:        []string{"manifest.json"},
-		Annotations:  desc.Annotations,
+		Annotations:  m.Annotations,
 	}
 
 	if parseErr != nil {
