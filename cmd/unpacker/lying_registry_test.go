@@ -14,7 +14,13 @@ import (
 
 	digest "github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/sigstore/sigstore-go/pkg/sign"
+	"google.golang.org/protobuf/encoding/protojson"
+
+	"github.com/Sifungurux/unpacker/internal/unpacker"
 )
+
+const bundleType = unpacker.CosignBundleArtifactType
 
 // lyingRegistry serves what a test puts in it, under whatever content type and
 // digest header the test claims for it.
@@ -79,6 +85,41 @@ func indexOf(manifest []byte) []byte {
 		ocispec.MediaTypeImageIndex, ocispec.MediaTypeImageManifest, digest.FromBytes(manifest), len(manifest))
 }
 
+// attach lists bundle as a signature on subject.
+func (r *lyingRegistry) attach(subject, bundle []byte) {
+	m := fmt.Appendf(nil, `{"schemaVersion":2,"mediaType":%q,"artifactType":%q,"config":{"mediaType":"application/vnd.oci.empty.v1+json","digest":%q,"size":2},"layers":[{"mediaType":%q,"digest":%q,"size":%d}],"subject":{"mediaType":%q,"digest":%q,"size":%d}}`,
+		ocispec.MediaTypeImageManifest, bundleType, r.blob([]byte("{}")), bundleType, r.blob(bundle), len(bundle),
+		ocispec.MediaTypeImageManifest, digest.FromBytes(subject), len(subject))
+	r.content["manifests/"+digest.FromBytes(m).String()] = served{contentType: ocispec.MediaTypeImageManifest, body: m}
+	r.content["referrers/"+digest.FromBytes(subject).String()] = served{contentType: ocispec.MediaTypeImageIndex,
+		body: fmt.Appendf(nil, `{"schemaVersion":2,"manifests":[{"mediaType":%q,"digest":%q,"size":%d,"artifactType":%q}]}`,
+			ocispec.MediaTypeImageManifest, digest.FromBytes(m), len(m), bundleType)}
+}
+
+func signWithKey(t *testing.T, data []byte) (bundle []byte, keyPath string) {
+	t.Helper()
+	pair, err := sign.NewEphemeralKeypair(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pb, err := sign.Bundle(&sign.PlainData{Data: data}, pair, sign.BundleOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bundle, err = protojson.Marshal(pb); err != nil {
+		t.Fatal(err)
+	}
+	pem, err := pair.GetPublicKeyPem()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath = filepath.Join(t.TempDir(), "key.pub")
+	if err := os.WriteFile(keyPath, []byte(pem), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return bundle, keyPath
+}
+
 func assertNoImage(t *testing.T, out string, err error) {
 	t.Helper()
 	if err == nil {
@@ -108,5 +149,23 @@ func TestCLI_PinnedIndexCannotBeGivenAnotherImage(t *testing.T) {
 	r.content[child] = served{contentType: ocispec.MediaTypeImageManifest, body: good}
 	if err := runCLI("-p", "-o", t.TempDir(), ref); err != nil {
 		t.Errorf("the honest answer should work: %v", err)
+	}
+}
+
+// No digest covers the content type. A signed index labelled as a manifest has
+// no layers, which used to be unpacked into an empty, verified image/.
+func TestCLI_MislabelledIndexIsNotAnEmptyArtifact(t *testing.T) {
+	for _, contentType := range []string{ocispec.MediaTypeImageManifest, "application/json",
+		"application/vnd.docker.distribution.manifest.v2+json"} {
+		t.Run(contentType, func(t *testing.T) {
+			r := newLyingRegistry(t)
+			index := indexOf(r.image("amd64", "good"))
+			bundle, key := signWithKey(t, index)
+			r.attach(index, bundle)
+			r.content["manifests/v1"] = served{contentType: contentType, body: index}
+			r.content["manifests/"+digest.FromBytes(index).String()] = r.content["manifests/v1"]
+			out := t.TempDir()
+			assertNoImage(t, out, runCLI("-p", "-k", "-o", out, "--verify-cosign-key", key, r.addr+"/a:v1"))
+		})
 	}
 }

@@ -373,6 +373,13 @@ func pullWithOras(ctx context.Context, cfg *Config, tmpDir string) (string, erro
 		return "", err
 	}
 
+	// The content type that ruled out an index above is only what the registry
+	// said. An index has no layers, so a mislabelled one would unpack to an empty
+	// image/ and count as success.
+	if len(layers) == 0 {
+		return "", fmt.Errorf("manifest %s, served as %q, lists no layers: nothing to unpack", desc.Digest, desc.MediaType)
+	}
+
 	// fetch each layer blob directly and write to tmpDir
 	if _, err := fetchLayers(ctx, repo, layers, tmpDir, budget); err != nil {
 		return "", err
