@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/text/cases"
@@ -80,10 +82,10 @@ type imageMeter struct {
 	below map[string]int // how many links are at or under a path
 	layer int
 
-	// Where case is ignored, "S" is the link "s" as well. spelled has the
-	// spelling of every path in below, by its folded form.
+	// Where case is ignored, "S" is the link "s" as well. spelled has how every
+	// path in below was written.
 	ignoresCase bool
-	spelled     map[string]string
+	spelled     map[spelling]string
 }
 
 type imageLink struct {
@@ -94,7 +96,7 @@ type imageLink struct {
 func newImageMeter(limit int64) *imageMeter {
 	return &imageMeter{remaining: limit, zstdWindow: maxZstdWindow,
 		skipped: map[byte]int{}, links: map[string]imageLink{},
-		below: map[string]int{}, spelled: map[string]string{}}
+		below: map[string]int{}, spelled: map[spelling]string{}}
 }
 
 // measureLayer takes what l expands to off m.remaining, and stops reading once
@@ -183,6 +185,10 @@ func (m *imageMeter) entry(hdr *tar.Header) error {
 	for _, v := range hdr.PAXRecords {
 		m.remaining -= int64(len(v))
 	}
+	// Before anything takes them apart. Nothing this long can be created.
+	if len(hdr.Name) > maxPath || len(hdr.Linkname) > maxPath {
+		return errors.New("its path or link target is longer than any path can be")
+	}
 	name := path.Clean("/" + hdr.Name)
 	if name == "/" {
 		m.remaining -= entryCost
@@ -194,7 +200,7 @@ func (m *imageMeter) entry(hdr *tar.Header) error {
 		return err
 	}
 	name = dir + "/" + base
-	if err := m.checkSpelling(name); err != nil {
+	if err := m.checkPath(name); err != nil {
 		return err
 	}
 
@@ -212,7 +218,7 @@ func (m *imageMeter) entry(hdr *tar.Header) error {
 			name = dir
 		default:
 			name = dir + "/" + removed
-			if err := m.checkSpelling(name); err != nil {
+			if err := m.checkPath(name); err != nil {
 				return err
 			}
 		}
@@ -227,9 +233,6 @@ func (m *imageMeter) entry(hdr *tar.Header) error {
 	m.forget(name, m.layer+1)
 	switch hdr.Typeflag {
 	case tar.TypeSymlink:
-		if len(hdr.Linkname) > maxPath {
-			return errors.New("its link target is longer than any path can be")
-		}
 		m.link(name, hdr.Linkname)
 	case tar.TypeLink:
 		// A hard link to a symlink is that symlink again, in another place.
@@ -237,7 +240,7 @@ func (m *imageMeter) entry(hdr *tar.Header) error {
 		if dir, err = m.resolve(dir); err != nil {
 			return err
 		}
-		if err := m.checkSpelling(dir + "/" + base); err != nil {
+		if err := m.checkPath(dir + "/" + base); err != nil {
 			return err
 		}
 		if l, ok := m.links[dir+"/"+base]; ok {
@@ -252,12 +255,12 @@ func (m *imageMeter) entry(hdr *tar.Header) error {
 func (m *imageMeter) link(name, target string) {
 	m.unlink(name)
 	m.links[name] = imageLink{target, m.layer}
-	for p := name; p != "/" && p != "."; p = path.Dir(p) {
+	m.eachPrefix(name, func(p string, key spelling) {
 		m.below[p]++
 		if m.ignoresCase {
-			m.spelled[foldPath(p)] = p
+			m.spelled[key] = p
 		}
-	}
+	})
 }
 
 func (m *imageMeter) unlink(name string) {
@@ -265,11 +268,28 @@ func (m *imageMeter) unlink(name string) {
 		return
 	}
 	delete(m.links, name)
-	for p := name; p != "/" && p != "."; p = path.Dir(p) {
+	m.eachPrefix(name, func(p string, key spelling) {
 		if m.below[p]--; m.below[p] == 0 {
 			delete(m.below, p)
-			delete(m.spelled, foldPath(p))
+			delete(m.spelled, key)
 		}
+	})
+}
+
+// eachPrefix calls f for /a, /a/b and /a/b/c, given the last. key is only
+// worked out where it is needed.
+func (m *imageMeter) eachPrefix(name string, f func(p string, key spelling)) {
+	var key spelling
+	for start := 1; start <= len(name); {
+		end := len(name)
+		if i := strings.IndexByte(name[start:], '/'); i >= 0 {
+			end = start + i
+		}
+		if m.ignoresCase {
+			key = key.child(name[start:end])
+		}
+		f(name[:end], key)
+		start = end + 1
 	}
 }
 
@@ -277,32 +297,60 @@ func (m *imageMeter) unlink(name string) {
 // directory with links in it, only in ways the file system ignores. umoci would
 // go through the link where the meter sees another name. Files overwrite each
 // other in such an image, so it could not be unpacked faithfully here anyway.
-func (m *imageMeter) checkSpelling(p string) error {
-	if !m.ignoresCase {
-		return nil
-	}
-	if other, ok := m.spelled[foldPath(p)]; ok && other != p {
-		return fmt.Errorf("%q and %q are the same path on this file system, which ignores case", p, other)
+func (m *imageMeter) checkSpelling(p string, key spelling) error {
+	if other, ok := m.spelled[key]; ok && other != p {
+		return fmt.Errorf("%q and %q are the same path on this file system, which ignores the difference", p, other)
 	}
 	return nil
 }
 
-// foldPath maps the spellings that a case-insensitive file system such as APFS
-// treats as one name to the same string. They also ignore Unicode composition.
-func foldPath(p string) string {
-	return norm.NFD.String(cases.Fold().String(norm.NFD.String(p)))
+// checkPath is checkSpelling for a path that has not been taken apart.
+func (m *imageMeter) checkPath(p string) error {
+	if !m.ignoresCase {
+		return nil
+	}
+	return m.checkSpelling(p, spellingOf(p))
 }
 
-// dirIgnoresCase tries it out, since neither the operating system nor the path
+// spelling stands for all the ways to write a path that a file system such as
+// APFS or HFS+ treats as one. It is a hash, built up one name at a time, so that
+// it stays small and cheap however long the path is.
+type spelling [sha256.Size]byte
+
+func (s spelling) child(name string) spelling {
+	name = strings.Map(func(r rune) rune {
+		if unicode.In(r, unicode.Cf, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector) {
+			return -1 // HFS+ skips some of these; skipping more only refuses more
+		}
+		return r
+	}, name)
+	name = norm.NFD.String(cases.Fold().String(norm.NFD.String(name)))
+	return sha256.Sum256(append(s[:], name...))
+}
+
+func spellingOf(p string) (s spelling) {
+	for _, name := range strings.Split(strings.TrimPrefix(p, "/"), "/") {
+		s = s.child(name)
+	}
+	return s
+}
+
+// dirIgnoresCase reports whether two spellings can be one file in dir: in
+// another case, or with an accent composed differently, which even a Mac's
+// case-sensitive file system ignores. It tries that out, since neither the operating system nor the path
 // tells: a Linux container can be writing to a folder on a Mac.
 func dirIgnoresCase(dir string) (bool, error) {
-	probe := filepath.Join(dir, "case-probe")
+	probe := filepath.Join(dir, "probe-\u00e9")
 	if err := os.WriteFile(probe, nil, 0600); err != nil {
 		return false, fmt.Errorf("probe the output file system: %w", err)
 	}
 	defer os.Remove(probe) //nolint:errcheck // the directory is scratch space
-	_, err := os.Lstat(filepath.Join(dir, "CASE-PROBE"))
-	return err == nil, nil
+	for _, other := range []string{"PROBE-\u00e9", "probe-e\u0301"} {
+		if _, err := os.Lstat(filepath.Join(dir, other)); err == nil {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // forget drops the links at or under name that came before the given layer.
@@ -317,8 +365,9 @@ func (m *imageMeter) forget(name string, before int) {
 	}
 }
 
-// maxLinks is where umoci gives up too. maxPath is Linux's limit on a path.
-const maxPath, maxLinks = 4096, 255
+// maxLinks is where umoci gives up too. maxPath is Linux's limit on a path, and
+// maxSteps is for a path that keeps going down and up again.
+const maxPath, maxLinks, maxSteps = 4096, 255, 2 * 4096
 
 // resolve follows the image's own links in dir, inside the image, and returns
 // a path with no trailing slash: "" is the root. Paths longer than any system
@@ -329,8 +378,10 @@ func (m *imageMeter) resolve(dir string) (string, error) {
 	}
 	todo := strings.Split(dir, "/")
 	resolved := ""
-	for followed := 0; len(todo) > 0; {
-		if followed > maxLinks || len(todo) > maxPath || len(resolved) > maxPath {
+	keys := []spelling{{}} // of resolved and of each directory above it
+	followed := 0
+	for steps := 0; len(todo) > 0; steps++ {
+		if steps > maxSteps || followed > maxLinks || len(todo) > maxPath || len(resolved) > maxPath {
 			return "", errors.New("its path is too long or loops")
 		}
 		next := todo[0]
@@ -340,19 +391,26 @@ func (m *imageMeter) resolve(dir string) (string, error) {
 			continue
 		case "..":
 			resolved = resolved[:max(strings.LastIndexByte(resolved, '/'), 0)]
+			keys = keys[:max(len(keys)-1, 1)]
 			continue
 		}
 		candidate := resolved + "/" + next
-		if err := m.checkSpelling(candidate); err != nil {
-			return "", err
+		var key spelling
+		if m.ignoresCase {
+			key = keys[len(keys)-1].child(next)
+			if err := m.checkSpelling(candidate, key); err != nil {
+				return "", err
+			}
 		}
 		l, ok := m.links[candidate]
 		if !ok {
 			resolved = candidate
+			keys = append(keys, key)
 			continue
 		}
 		if path.IsAbs(l.target) {
 			resolved = ""
+			keys = keys[:1]
 		}
 		followed++
 		todo = append(strings.Split(l.target, "/"), todo...)

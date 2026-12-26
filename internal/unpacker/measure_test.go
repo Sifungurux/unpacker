@@ -160,3 +160,55 @@ func TestImageMeter_FollowingLinksIsCheap(t *testing.T) {
 		})
 	}
 }
+
+// Names are as long as the registry likes, and are taken apart piece by piece.
+func TestImageMeter_LongNamesAreCheap(t *testing.T) {
+	for name, hdr := range map[string]*tar.Header{
+		"the first link":   {Name: strings.Repeat("a/", 5000) + "s", Typeflag: tar.TypeSymlink, Linkname: "x"},
+		"a file":           {Name: strings.Repeat("a/", 500_000) + "f"},
+		"links to links":   {Name: strings.Repeat("s/", 1500) + "f"},
+		"hard link target": {Name: "h", Typeflag: tar.TypeLink, Linkname: strings.Repeat("a/", 500_000) + "f"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newImageMeter(1 << 40)
+			m.ignoresCase = true
+			if name != "the first link" { // with none there is nothing to follow, and a shortcut
+				if err := m.entry(&tar.Header{Name: "s", Typeflag: tar.TypeSymlink, Linkname: strings.Repeat("b/", 800) + strings.Repeat("../", 800)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			err := m.entry(hdr)
+			runtime.ReadMemStats(&after)
+			if err == nil {
+				t.Error("no system accepts this path, so it should be refused")
+			}
+			if used := (after.TotalAlloc - before.TotalAlloc) >> 20; used > 64 {
+				t.Errorf("allocated %d MiB for one entry", used)
+			}
+		})
+	}
+}
+
+func TestImageMeter_RefusesAnotherSpellingOfALink(t *testing.T) {
+	for name, spellings := range map[string][2]string{
+		"case":                  {"dir/s", "DIR/S"},
+		"composition":           {"caf\u00e9/s", "cafe\u0301/s"},
+		"ignored by HFS+":       {"dir/s", "dir/s\u200d"},
+		"a directory above one": {"dir/s", "Dir/other"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, ignores := range []bool{true, false} {
+				m := newImageMeter(1 << 40)
+				m.ignoresCase = ignores
+				if err := m.entry(&tar.Header{Name: spellings[0], Typeflag: tar.TypeSymlink, Linkname: "x"}); err != nil {
+					t.Fatal(err)
+				}
+				if err := m.entry(&tar.Header{Name: spellings[1] + "/f"}); (err != nil) != ignores {
+					t.Errorf("file system ignores case: %v, error = %v", ignores, err)
+				}
+			}
+		})
+	}
+}

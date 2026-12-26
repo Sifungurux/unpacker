@@ -544,3 +544,17 @@ measuring saw two names. Scan 4 filed this as Low; a limit that can be evaded is
 rubric. The output file system is now tried out, and an image that spells the path of a link in two
 ways is refused there. Test: the "in another case" case of `TestCLI_SymlinksCannotHideDirectories`,
 which only runs on such a file system.
+
+## F41: long names exhausted memory in the measuring · High · closed (introduced by F40)
+
+A tar name may be 1 MiB. Where case is ignored every prefix of a link's name was folded and kept,
+which is quadratic. Names are now refused past 4,096 before anything else happens, a path's spelling
+is a hash built one name at a time, and following links takes a bounded number of steps.
+Test: `TestImageMeter_LongNamesAreCheap`.
+
+## F42: other spellings of one name · Medium · closed
+
+F40 covered case. HFS+ also skips invisible characters, and even a case-sensitive APFS ignores how an
+accent is composed, which was not tried out. Both are covered.
+Test: `TestImageMeter_RefusesAnotherSpellingOfALink`. The invisible characters are tested in the
+meter only; there was no HFS+ volume here to unpack onto.
