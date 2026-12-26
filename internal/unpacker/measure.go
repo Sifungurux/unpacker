@@ -81,6 +81,7 @@ type imageMeter struct {
 	links map[string]imageLink
 	below map[string]int // how many links are at or under a path
 	layer int
+	kept  int // roughly the bytes ever put in these maps, which do not shrink
 
 	// Where case is ignored, "S" is the link "s" as well. spelled has how every
 	// path in below was written.
@@ -178,9 +179,17 @@ func (m *imageMeter) measureTar(ctx context.Context, tr *tar.Reader) error {
 	return nil
 }
 
+// maxKept is how much an imageMeter may remember. Ordinary images need a few
+// MiB. --max-image-bytes does not do for this: it is meant for a disk. mapEntry
+// is about what an entry in links, or in below and spelled, takes.
+const maxKept, mapEntry = 256 << 20, 200
+
 // entry charges one tar entry, content aside, and keeps track of what it does
 // to the links. The steps are those of UnpackEntry in umoci's oci/layer.
 func (m *imageMeter) entry(hdr *tar.Header) error {
+	if m.kept > maxKept {
+		return limitErrorf("the image's links take more than %d bytes to keep track of", maxKept)
+	}
 	m.remaining -= int64(len(hdr.Name) + len(hdr.Linkname))
 	for _, v := range hdr.PAXRecords {
 		m.remaining -= int64(len(v))
@@ -233,7 +242,9 @@ func (m *imageMeter) entry(hdr *tar.Header) error {
 	m.forget(name, m.layer+1)
 	switch hdr.Typeflag {
 	case tar.TypeSymlink:
-		m.link(name, hdr.Linkname)
+		// Cloned because it is a piece of the whole extended header, which can
+		// be 1 MiB and would be kept with it.
+		m.link(name, strings.Clone(hdr.Linkname))
 	case tar.TypeLink:
 		// A hard link to a symlink is that symlink again, in another place.
 		dir, base := path.Split(path.Clean("/" + hdr.Linkname))
@@ -255,7 +266,11 @@ func (m *imageMeter) entry(hdr *tar.Header) error {
 func (m *imageMeter) link(name, target string) {
 	m.unlink(name)
 	m.links[name] = imageLink{target, m.layer}
+	m.kept += len(name) + len(target) + mapEntry
 	m.eachPrefix(name, func(p string, key spelling) {
+		if m.below[p] == 0 {
+			m.kept += mapEntry
+		}
 		m.below[p]++
 		if m.ignoresCase {
 			m.spelled[key] = p
@@ -337,8 +352,9 @@ func spellingOf(p string) (s spelling) {
 
 // dirIgnoresCase reports whether two spellings can be one file in dir: in
 // another case, or with an accent composed differently, which even a Mac's
-// case-sensitive file system ignores. It tries that out, since neither the operating system nor the path
-// tells: a Linux container can be writing to a folder on a Mac.
+// case-sensitive file system ignores. It tries that out, since neither the
+// operating system nor the path tells: a Linux container can be writing to a
+// folder on a Mac.
 func dirIgnoresCase(dir string) (bool, error) {
 	probe := filepath.Join(dir, "probe-\u00e9")
 	if err := os.WriteFile(probe, nil, 0600); err != nil {

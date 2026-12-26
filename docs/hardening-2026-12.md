@@ -558,3 +558,14 @@ F40 covered case. HFS+ also skips invisible characters, and even a case-sensitiv
 accent is composed, which was not tried out. Both are covered.
 Test: `TestImageMeter_RefusesAnotherSpellingOfALink`. The invisible characters are tested in the
 meter only; there was no HFS+ volume here to unpack onto.
+
+The independent reviewer (a fourth fresh one) then reported four Mediums, F43 to F46, all reproduced
+before being fixed, and nothing above that.
+
+## F43: remembering links took as much memory as the disk limit allows · Medium · closed (introduced by F38)
+
+The measuring keeps every link's path, and only `--max-image-bytes`, 10 GiB, bounded that. The
+reviewer held 323 MiB with a 385 KiB blob. While fixing it a second way turned up: a link target from
+`archive/tar` is a piece of its whole extended header, so 60 short ones kept 52 MiB alive. What is
+remembered is now limited to 256 MiB, and targets are copied out.
+Test: `TestImageMeter_RemembersABoundedAmount`.

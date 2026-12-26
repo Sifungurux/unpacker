@@ -212,3 +212,47 @@ func TestImageMeter_RefusesAnotherSpellingOfALink(t *testing.T) {
 		})
 	}
 }
+
+func liveHeap() int64 {
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int64(m.HeapAlloc)
+}
+
+// The limit is for a disk. What the meter remembers has to fit in memory.
+func TestImageMeter_RemembersABoundedAmount(t *testing.T) {
+	t.Run("long paths", func(t *testing.T) {
+		m := newImageMeter(1 << 40)
+		deep := strings.Repeat(strings.Repeat("d", 200)+"/", 20)
+		err := m.entry(&tar.Header{Name: "s", Typeflag: tar.TypeSymlink, Linkname: deep})
+		for i := 0; err == nil && i < 100_000; i++ {
+			err = m.entry(&tar.Header{Name: fmt.Sprintf("s/%d", i), Typeflag: tar.TypeSymlink, Linkname: "x"})
+		}
+		if !errors.Is(err, ErrLimit) {
+			t.Errorf("error = %v after 400 MB of paths, want a limit error", err)
+		}
+	})
+	// archive/tar hands out pieces of the whole extended header, up to 1 MiB.
+	t.Run("large headers", func(t *testing.T) {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		for i := range 60 {
+			if err := tw.WriteHeader(&tar.Header{Name: fmt.Sprintf("s%d", i), Typeflag: tar.TypeSymlink, Linkname: strings.Repeat("x", 150),
+				PAXRecords: map[string]string{"TEST.pad": strings.Repeat("p", 900<<10)}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tw.Close()
+		before := liveHeap()
+		m := newImageMeter(1 << 40)
+		if err := m.measureTar(context.Background(), tar.NewReader(bytes.NewReader(buf.Bytes()))); err != nil {
+			t.Fatal(err)
+		}
+		if kept := (liveHeap() - before) >> 20; kept > 5 {
+			t.Errorf("60 short links keep %d MiB alive", kept)
+		}
+		runtime.KeepAlive(m)
+		runtime.KeepAlive(&buf)
+	})
+}
