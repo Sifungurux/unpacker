@@ -38,7 +38,7 @@ func rootCmd() *cobra.Command {
 	var maxTotalBytes int64
 	var maxFileBytes int64
 	var maxEntries int
-	var maxManifestBytes int64
+	var maxManifestBytes, maxImageBytes int64
 	var maxReferrers int
 	var platform string
 	var timeout time.Duration
@@ -76,6 +76,7 @@ func rootCmd() *cobra.Command {
 					MaxFileBytes:     maxFileBytes,
 					MaxEntries:       maxEntries,
 					MaxManifestBytes: maxManifestBytes,
+					MaxImageBytes:    maxImageBytes,
 				},
 			}
 
@@ -214,6 +215,8 @@ func rootCmd() *cobra.Command {
 		"Maximum bytes written for a single file in an archive")
 	cmd.Flags().IntVar(&maxEntries, "max-entries", unpacker.DefaultMaxEntries,
 		"Maximum number of entries in an archive")
+	cmd.Flags().Int64Var(&maxImageBytes, "max-image-bytes", unpacker.DefaultMaxImageBytes,
+		"Maximum bytes a container image may expand to, counting 4 KiB per entry")
 	cmd.Flags().Int64Var(&maxManifestBytes, "max-manifest-bytes", unpacker.DefaultMaxManifestBytes,
 		"Maximum bytes in one manifest or image config")
 	cmd.Flags().IntVar(&maxReferrers, "max-referrers", unpacker.DefaultMaxReferrers,

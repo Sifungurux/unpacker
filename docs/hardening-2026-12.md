@@ -215,3 +215,23 @@ and no `result.json` for the config cases. **After.** All pass with zero request
 F16, F17 and F5 share one commit because they rewrite the same block of `main.go`.
 **Not covered:** errors cobra raises itself (an unknown flag, no image argument) write no
 `result.json`, because the output directory is not known yet.
+
+## F6: `runUmoci` outside the limit system · High, not Medium · closed (ledger D14)
+
+**What.** The driver asked for a check of the layout's declared sizes. That would not have closed
+this: declared sizes are compressed, `Pull` already checks them, and a layer of a few KiB that
+declares itself honestly expanded without limit. A registry filling the disk is High by the rubric.
+
+**Change.** Each layer is streamed once and counted before umoci starts. umoci reads the same
+digest-verified files, so this bounds what it writes rather than what the manifest claims. The limit
+is `--max-image-bytes`, default 10 GiB, charging 4 KiB per entry plus content. On the tar path
+`--max-entries` is now shared across layers, as the byte limit was.
+
+**Rejected on the way.** Reusing `--max-total-bytes` refused the stock `python:3.13` image at its
+1 GiB default, so images have their own limit.
+
+**Before.** `TestUnpack_ImageLayersAreMeasuredBeforeUmoci` and
+`TestUnpack_EntryLimitIsSharedAcrossLayers`: umoci or the extractor published everything.
+**After.** Pass. `TestUnpack_OrdinaryImageStillUnpacks` guards against refusing valid layers.
+
+**Cost.** Image layers are decompressed twice.

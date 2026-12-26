@@ -61,6 +61,9 @@ const (
 	// kilobytes in practice. 4 MiB is what the OCI distribution spec asks
 	// registries to accept and what oras-go allows itself.
 	DefaultMaxManifestBytes int64 = 4 << 20
+	// Container images are far larger than charts: python:3.13 alone passes
+	// 1 GiB. This is a backstop against a bomb, not an estimate of a good size.
+	DefaultMaxImageBytes int64 = 10 << 30
 	// A referrers listing is registry-controlled and each entry is a separate
 	// download; 100 is far past any real image's attachments.
 	DefaultMaxReferrers int = 100
@@ -73,6 +76,9 @@ type Limits struct {
 	MaxEntries    int
 	// MaxManifestBytes bounds one manifest or image config.
 	MaxManifestBytes int64
+	// MaxImageBytes bounds what a container image's layers expand to together.
+	// It stands in for the first three on the umoci path.
+	MaxImageBytes int64
 }
 
 // withDefaults fills in any unset field. Zero and negative both mean "not
@@ -90,6 +96,9 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.MaxManifestBytes <= 0 {
 		l.MaxManifestBytes = DefaultMaxManifestBytes
+	}
+	if l.MaxImageBytes <= 0 {
+		l.MaxImageBytes = DefaultMaxImageBytes
 	}
 	return l
 }
@@ -185,12 +194,11 @@ func unpackInto(ctx context.Context, cfg *Config, imageDir string) error {
 	// defaulted, so no inner step can re-apply them to a running budget.
 	lim := cfg.Limits.withDefaults()
 
-	var allowed []layer
+	var layers, allowed []layer
 
 	manifestPath := filepath.Join(cfg.OutputDir, "manifest.json")
 	if data, err := os.ReadFile(manifestPath); err == nil {
-		layers, err := parseLayers(data)
-		if err != nil {
+		if layers, err = parseLayers(data); err != nil {
 			return err
 		}
 		// Every matching layer is extracted, not just the first. An artifact
@@ -214,6 +222,9 @@ func unpackInto(ctx context.Context, cfg *Config, imageDir string) error {
 	if hasTar || hasBlobs {
 		if len(allowed) > 0 {
 			return extractLayers(ctx, tmpDir, imageDir, allowed, lim)
+		}
+		if err := measureLayers(ctx, tmpDir, layers, lim); err != nil {
+			return err
 		}
 		return runUmoci(ctx, tmpDir, imageDir)
 	}
@@ -269,19 +280,20 @@ func extractLayers(ctx context.Context, tmpDir, imageDir string, layers []layer,
 	if err := os.MkdirAll(imageDir, 0755); err != nil {
 		return fmt.Errorf("create image dir: %w", err)
 	}
-	// The byte budget is shared across layers: --max-total-bytes bounds what
-	// the artifact expands to, not what each of its layers does.
+	// The budget is shared across layers: --max-total-bytes and --max-entries
+	// bound what the artifact expands to, not what each of its layers does.
 	budget := lim
 	for _, l := range layers {
 		src, err := blobPath(tmpDir, l)
 		if err != nil {
 			return err
 		}
-		written, err := extractTar(ctx, src, imageDir, budget)
+		written, entries, err := extractTar(ctx, src, imageDir, budget)
 		if err != nil {
 			return fmt.Errorf("extract layer %s: %w", l.Digest, err)
 		}
 		budget.MaxTotalBytes -= written
+		budget.MaxEntries -= entries
 	}
 	if len(layers) > 1 {
 		log.Printf("extracted %d layers", len(layers))
@@ -336,23 +348,23 @@ func dirExists(path string) bool {
 // ExtractTar extracts a .tar.gz file to destDir, bounded by lim. A zero-value
 // lim resolves to the defaults. Exported for testing.
 func ExtractTar(ctx context.Context, tarPath, destDir string, lim Limits) error {
-	_, err := extractTar(ctx, tarPath, destDir, lim.withDefaults())
+	_, _, err := extractTar(ctx, tarPath, destDir, lim.withDefaults())
 	return err
 }
 
-// extractTar is ExtractTar plus the number of bytes written, so a caller
+// extractTar is ExtractTar plus the bytes and entries used, so a caller
 // extracting several layers can share one budget between them. lim must
 // already be resolved by withDefaults.
-func extractTar(ctx context.Context, tarPath, destDir string, lim Limits) (int64, error) {
+func extractTar(ctx context.Context, tarPath, destDir string, lim Limits) (total int64, entries int, err error) {
 	f, err := os.Open(tarPath)
 	if err != nil {
-		return 0, fmt.Errorf("open tar: %w", err)
+		return 0, 0, fmt.Errorf("open tar: %w", err)
 	}
 	defer f.Close()
 
 	stream, closeStream, err := tarStream(f)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer closeStream()
 
@@ -361,8 +373,6 @@ func extractTar(ctx context.Context, tarPath, destDir string, lim Limits) (int64
 	tr := tar.NewReader(ctxReader{ctx, stream})
 	cleanDest := filepath.Clean(destDir) + string(os.PathSeparator)
 
-	var entries int
-	var total int64
 	skipped := map[byte]int{}
 
 	for {
@@ -371,12 +381,12 @@ func extractTar(ctx context.Context, tarPath, destDir string, lim Limits) (int64
 			break
 		}
 		if err != nil {
-			return total, fmt.Errorf("read tar entry: %w", err)
+			return total, entries, fmt.Errorf("read tar entry: %w", err)
 		}
 
 		entries++
 		if entries > lim.MaxEntries {
-			return total, limitErrorf("archive has more than %d entries (--max-entries)", lim.MaxEntries)
+			return total, entries, limitErrorf("archive has more than %d entries (--max-entries)", lim.MaxEntries)
 		}
 
 		target := filepath.Join(destDir, filepath.Clean(hdr.Name))
@@ -385,7 +395,7 @@ func extractTar(ctx context.Context, tarPath, destDir string, lim Limits) (int64
 			continue
 		}
 		if !strings.HasPrefix(target, cleanDest) {
-			return total, fmt.Errorf("illegal path in tar: %s", hdr.Name)
+			return total, entries, fmt.Errorf("illegal path in tar: %s", hdr.Name)
 		}
 
 		// Perm() keeps only the 0777 bits, dropping setuid/setgid/sticky:
@@ -396,15 +406,15 @@ func extractTar(ctx context.Context, tarPath, destDir string, lim Limits) (int64
 		switch hdr.Typeflag {
 		case tar.TypeDir:
 			if err := os.MkdirAll(target, mode); err != nil {
-				return total, err
+				return total, entries, err
 			}
 		case tar.TypeReg:
 			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
-				return total, err
+				return total, entries, err
 			}
 			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 			if err != nil {
-				return total, err
+				return total, entries, err
 			}
 			// Read one byte past whichever limit binds first, so an
 			// over-large entry is detected without writing it out in full.
@@ -427,14 +437,14 @@ func extractTar(ctx context.Context, tarPath, destDir string, lim Limits) (int64
 				copyErr = closeErr
 			}
 			if copyErr != nil {
-				return total, copyErr
+				return total, entries, copyErr
 			}
 			switch {
 			case n > lim.MaxFileBytes:
-				return total, limitErrorf("file %s exceeds the %d byte limit for a single file (--max-file-bytes)",
+				return total, entries, limitErrorf("file %s exceeds the %d byte limit for a single file (--max-file-bytes)",
 					hdr.Name, lim.MaxFileBytes)
 			case total+n > lim.MaxTotalBytes:
-				return total, limitErrorf("archive expands past the %d byte total limit (--max-total-bytes)",
+				return total, entries, limitErrorf("archive expands past the %d byte total limit (--max-total-bytes)",
 					lim.MaxTotalBytes)
 			}
 			total += n
@@ -462,7 +472,7 @@ func extractTar(ctx context.Context, tarPath, destDir string, lim Limits) (int64
 		log.Printf("skipped %d unsupported tar entries (%s): only regular files and directories are extracted",
 			totalSkipped(skipped), describeSkipped(skipped))
 	}
-	return total, nil
+	return total, entries, nil
 }
 
 // Modes an extracted entry may take. The archive chooses within these, so a
@@ -513,6 +523,73 @@ func describeSkipped(skipped map[byte]int) string {
 	}
 	sort.Strings(parts) // map order is random; a log line that reorders run to run is noise
 	return strings.Join(parts, ", ")
+}
+
+// measureLayers holds an image to --max-image-bytes before umoci unpacks it.
+// umoci has no limits of its own, and the sizes a manifest declares are
+// compressed ones, so a few honest kilobytes can still fill a disk. Each layer
+// is therefore read through once and what it really expands to is counted.
+// umoci then reads the same bytes from the same files.
+//
+// The price is decompressing every layer twice.
+func measureLayers(ctx context.Context, tmpDir string, layers []layer, lim Limits) error {
+	remaining := lim.MaxImageBytes
+	for _, l := range layers {
+		if err := measureLayer(ctx, tmpDir, l, &remaining); err != nil {
+			return fmt.Errorf("layer %s: %w", l.Digest, err)
+		}
+		if remaining < 0 {
+			return limitErrorf("image expands past the limit of %d bytes (--max-image-bytes)", lim.MaxImageBytes)
+		}
+	}
+	return nil
+}
+
+// entryCost is what one tar entry is charged on top of its content: a file
+// system block, so that millions of empty files count for something too.
+const entryCost = 4096
+
+// measureLayer takes what l expands to off remaining, and stops reading once
+// that is negative.
+func measureLayer(ctx context.Context, tmpDir string, l layer, remaining *int64) error {
+	src, err := blobPath(tmpDir, l)
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	// Unrecognised bytes are read as a plain tar, as umoci would: an empty or
+	// pre-POSIX tar has no magic number and is still a valid layer.
+	br := bufio.NewReader(f)
+	stream, closeStream := io.Reader(br), func() {}
+	if _, kind := sniffCompression(br); kind != compressionUnknown {
+		if stream, closeStream, err = tarStream(br); err != nil {
+			return err
+		}
+	}
+	defer closeStream()
+
+	tr := tar.NewReader(ctxReader{ctx, stream})
+	for *remaining >= 0 {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read tar entry: %w", err)
+		}
+		*remaining -= entryCost
+		n, err := io.Copy(io.Discard, io.LimitReader(tr, max(*remaining, 0)+1))
+		if err != nil {
+			return fmt.Errorf("read %s: %w", hdr.Name, err)
+		}
+		*remaining -= n
+	}
+	return nil
 }
 
 func runUmoci(ctx context.Context, tmpDir, imageDir string) error {

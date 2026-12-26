@@ -313,7 +313,7 @@ goes red rather than skipping.
 
 ## Tier 2 — correctness and robustness
 
-### D14 · ⛔ open · `runUmoci` is outside the limit system
+### D14 · ✅ done (hardening-2026-12, F6) · `runUmoci` is outside the limit system
 
 **What.** `--max-total-bytes`, `--max-file-bytes` and `--max-entries` bound the tar and copy
 paths, and since v0.8.0 the download phase too. `runUmoci` shells out to the `umoci` binary with
@@ -575,7 +575,8 @@ Four small leftovers in unpacker, from the 2026-08-31 review's P3. Do them as se
 - ~~**D13** — integration suite in CI.~~ Done: the media-type half runs on every PR, with
   `SUITES=mediatype` making its prerequisites mandatory rather than a reason to skip. The
   container half remains out, deliberately.
-- **D14** — `runUmoci` outside the limit system.
+- ~~**D14** — `runUmoci` outside the limit system.~~ Done, by measuring rather than option (a); see
+  `hardening-2026-12.md` F6.
 - ~~**D15** — no timeout, no signal handling.~~ Done, see `hardening-2026-12.md` F2.
 - **D16** — unsigned releases, unpinned actions.
 - **D17** — notation. Needs a decision on whether anything in the estate signs with it.
@@ -588,7 +589,6 @@ Four small leftovers in unpacker, from the 2026-08-31 review's P3. Do them as se
 
 2. **D16** — sign the releases. Mostly workflow work, no code risk, and the credibility argument
    writes itself now that v0.9.0 verifies signatures.
-3. **D14** — bound the umoci path, with honest wording about what the bound covers.
 4. **D18** — gather registry evidence, then either tighten or close it.
 7. **D11**, **D17** — both need a decision from you more than they need work.
 6. **D7** — last, and only with CI green.
