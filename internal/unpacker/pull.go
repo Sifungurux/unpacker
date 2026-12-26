@@ -545,6 +545,11 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve image digest: %w", err)
 	}
+	// Likewise: this is what the layers parse, see maxParsed.
+	served, err := img.RawManifest()
+	if err != nil {
+		return "", fmt.Errorf("read manifest: %w", err)
+	}
 	img = ociImage{img}
 
 	// crane.Pull is lazy — it has the manifest and none of the blobs, so the
@@ -564,12 +569,8 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 	// layers, Docker's maximum, gets there with a manifest of 500 KiB, and
 	// ordinary manifests are a hundredth of that.
 	const maxParsed = 64 << 20
-	raw, err := img.RawManifest()
-	if err != nil {
-		return "", fmt.Errorf("read manifest: %w", err)
-	}
-	if len(raw)*len(manifest.Layers) > maxParsed {
-		return "", limitErrorf("a manifest of %d bytes is too large for an image of %d layers", len(raw), len(manifest.Layers))
+	if len(served)*len(manifest.Layers) > maxParsed {
+		return "", limitErrorf("a manifest of %d bytes is too large for an image of %d layers", len(served), len(manifest.Layers))
 	}
 	budget := newDownloadBudget(cfg.Limits)
 	if err := budget.chargeMetadata(ocispec.Descriptor{

@@ -638,9 +638,15 @@ umoci remembers every path of a layer, at about 2.5 times its length. Up to the 
 several GB. A layer whose paths would take over 1 GiB is now refused.
 Test: `TestImageMeter_BoundsThePathsUmociRemembers`.
 
+## F52: F49 measured the wrong manifest · Medium · closed (gap in F49)
+
+Found by the automated review of F49. It measured the manifest after normalising, which drops what a
+later duplicate key overwrites, while the library parses the one the registry sent.
+Test: the "large until parsed" case of `TestCLI_ManifestSizeTimesLayersIsBounded`.
+
 ## Where this ends
 
-Six scans were the limit, and none of them was clean, so the stop condition is not met. F47 to F51 have
+Six scans were the limit, and none of them was clean, so the stop condition is not met. F47 to F52 have
 their own tests and a green gate, but no independent reviewer has looked at the fixes. Most findings
 since scan 4 were in `measure.go`, which has to predict what umoci does. Limits inside umoci, or
 unpacking images without it, would remove the need to.
