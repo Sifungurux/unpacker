@@ -75,3 +75,24 @@ func TestCLI_ReferrerListingIsBoundedAndNotRecorded(t *testing.T) {
 		body: []byte(strings.Replace(honest, bundleType, strings.Repeat("x", 2<<20), 1))}
 	assertLimit(t, runCLI("-p", "-k", "-o", t.TempDir(), "--with-referrers", "--max-manifest-bytes", "1048576", r.addr+"/a:v1"))
 }
+
+// Thousands of two-byte files are few bytes and many blocks and inodes.
+func TestCLI_ReferrerFilesCountAsEntries(t *testing.T) {
+	r := newLyingRegistry(t)
+	manifest := r.image("amd64", "good")
+	r.content["manifests/v1"] = served{contentType: ocispec.MediaTypeImageManifest, body: manifest}
+	r.attach(manifest, []byte("a bundle"))
+	var layers []string
+	for i := range 50 {
+		b := fmt.Appendf(nil, "%d", i)
+		layers = append(layers, descriptor("text/plain", r.blob(b), len(b)))
+	}
+	ref := manifestOf("application/vnd.oci.empty.v1+json", r.blob([]byte("{}")), 2, layers...)
+	ref = append(ref[:len(ref)-1], fmt.Sprintf(`,"artifactType":"text/plain","subject":%s}`,
+		descriptor(ocispec.MediaTypeImageManifest, digest.FromBytes(manifest), len(manifest)))...)
+	r.content["manifests/"+digest.FromBytes(ref).String()] = served{contentType: ocispec.MediaTypeImageManifest, body: ref}
+	r.content["referrers/"+digest.FromBytes(manifest).String()] = served{contentType: ocispec.MediaTypeImageIndex,
+		body: fmt.Appendf(nil, `{"schemaVersion":2,"manifests":[%s]}`,
+			descriptor(ocispec.MediaTypeImageManifest, digest.FromBytes(ref), len(ref)))}
+	assertLimit(t, runCLI("-p", "-k", "-o", t.TempDir(), "--with-referrers", "--max-entries", "20", r.addr+"/a:v1"))
+}

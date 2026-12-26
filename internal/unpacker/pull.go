@@ -154,12 +154,14 @@ type downloadBudget struct {
 	maxFile     int64
 	maxManifest int64
 	remaining   int64
+	entries     int   // files still allowed, counted by fetchLayers
 	retained    int64 // registry-supplied text kept in memory for the whole run
 }
 
 func newDownloadBudget(lim Limits) *downloadBudget {
 	lim = lim.withDefaults()
-	return &downloadBudget{maxFile: lim.MaxFileBytes, maxManifest: lim.MaxManifestBytes, remaining: lim.MaxTotalBytes}
+	return &downloadBudget{maxFile: lim.MaxFileBytes, maxManifest: lim.MaxManifestBytes,
+		remaining: lim.MaxTotalBytes, entries: lim.MaxEntries}
 }
 
 // charge reserves desc.Size against the budget before a byte is fetched.
@@ -262,6 +264,12 @@ func fetchLayers(ctx context.Context, fetcher content.Fetcher, layers []layer, d
 			continue
 		}
 		seen[l.file] = true
+		// Small files are few bytes and still a block and an inode each.
+		if budget != nil {
+			if budget.entries--; budget.entries < 0 {
+				return nil, limitErrorf("more files to download than --max-entries allows")
+			}
+		}
 		if err := fetchBlobToFile(ctx, fetcher, l.Descriptor, filepath.Join(dir, l.file), budget); err != nil {
 			return nil, err
 		}
