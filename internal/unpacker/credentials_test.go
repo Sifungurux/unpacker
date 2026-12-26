@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/registry"
 	digest "github.com/opencontainers/go-digest"
+	"oras.land/oras-go/v2/registry/remote/retry"
 )
 
 // credentialSink challenges every request for basic auth and records whether
@@ -147,6 +149,71 @@ func TestNewOrasRepository_RefusesAnAmbiguousHost(t *testing.T) {
 			}
 			if _, err := newOrasRepository(&Config{Image: "docker.io/myorg/app:v1", Creds: creds}); err != nil {
 				t.Errorf("a spelled-out Docker Hub reference should work: %v", err)
+			}
+		})
+	}
+}
+
+// A registry reached over TLS can still name a plain HTTP address, as its token
+// server or in a redirect. crane has httpsOnly for that. On the oras path the
+// library refuses it, and this is here to notice if an upgrade stops doing so.
+func TestNewOrasRepository_TLSRegistryCannotSendCredentialsToHTTP(t *testing.T) {
+	for _, tc := range []string{"token realm", "token redirect", "redirect", "no downgrade"} {
+		t.Run(tc, func(t *testing.T) {
+			var leaked, authed atomic.Bool
+			plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if r.Header.Get("Authorization") != "" || strings.Contains(string(body)+r.URL.RawQuery, "secret") {
+					leaked.Store(true)
+				}
+				w.Header().Set("WWW-Authenticate", `Basic realm="test"`)
+				w.WriteHeader(http.StatusUnauthorized)
+			}))
+			defer plain.Close()
+
+			var srv *httptest.Server
+			srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hasAuth := r.Header.Get("Authorization") != ""
+				if hasAuth {
+					authed.Store(true)
+				}
+				switch {
+				case r.URL.Path == "/token":
+					http.Redirect(w, r, plain.URL+"/token", http.StatusTemporaryRedirect)
+				case tc == "token realm":
+					w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="%s/token",service="x"`, plain.URL))
+					w.WriteHeader(http.StatusUnauthorized)
+				case tc == "token redirect":
+					w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="%s/token",service="x"`, srv.URL))
+					w.WriteHeader(http.StatusUnauthorized)
+				case tc == "redirect" && hasAuth:
+					http.Redirect(w, r, plain.URL+r.URL.Path, http.StatusTemporaryRedirect)
+				default:
+					w.Header().Set("WWW-Authenticate", `Basic realm="test"`)
+					w.WriteHeader(http.StatusUnauthorized)
+				}
+			}))
+			defer srv.Close()
+			old := retry.DefaultClient.Transport
+			retry.DefaultClient.Transport = srv.Client().Transport
+			defer func() { retry.DefaultClient.Transport = old }()
+
+			repo, err := newOrasRepository(&Config{Image: srv.Listener.Addr().String() + "/test/x:v1",
+				Creds: &Credentials{Username: "user", Password: "secret"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, err = repo.FetchReference(context.Background(), "v1")
+			t.Logf("refused with: %v", err)
+			if err == nil {
+				t.Error("this registry never accepts anything")
+			}
+			if leaked.Load() {
+				t.Error("the credentials went out over plain HTTP")
+			}
+			// Proves the test can see a credential at all.
+			if (tc == "no downgrade" || tc == "redirect") && !authed.Load() {
+				t.Error("the credentials never reached the TLS registry either")
 			}
 		})
 	}

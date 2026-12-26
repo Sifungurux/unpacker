@@ -393,3 +393,11 @@ If you gate on those, b is justified. Today such an artifact is refused under a 
 **Pick: a until the registries have been probed, then b.** Verification is not affected: a skipped
 bundle is never verified. The probe of Harbor, ECR, Artifact Registry, Docker Hub and ghcr.io was not
 done; it needs accounts, and the driver makes it a separate task.
+
+## Checked, not real: the oras path has no `httpsOnly`
+
+An automated review noted that crane's transport refuses plain HTTP when there are credentials and
+the oras client's does not. oras-go 2.7.1 covers it: it rejects a plain HTTP token realm, or a token
+redirect to one, from a TLS registry, and drops the credentials when a request is redirected to
+another origin. `TestNewOrasRepository_TLSRegistryCannotSendCredentialsToHTTP` passes with no code
+change, and is kept to catch an upgrade that stops doing this.
