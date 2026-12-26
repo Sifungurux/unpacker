@@ -407,8 +407,9 @@ type nameClashes struct {
 }
 
 type writtenAs struct {
-	path  uint64
-	isDir bool
+	path   uint64
+	isDir  bool
+	joined bool // it is a directory, and another spelling of it is in there too
 }
 
 // newNameClashes returns nil, on which every method does nothing, if the file
@@ -432,12 +433,21 @@ func (c *nameClashes) add(name string, isDir bool) (kept int) {
 		k, path := maphash.Bytes(c.seed, key[:]), maphash.String(c.seed, p)
 		isDir := isDir || p != name
 		first, ok := c.written[k]
-		if !ok {
-			c.written[k] = writtenAs{path, isDir}
+		clash := false
+		switch {
+		case !ok:
+			first = writtenAs{path: path, isDir: isDir}
 			kept += 60
-		} else if first.path == path {
-			c.written[k] = writtenAs{path, isDir}
-		} else if !(isDir && first.isDir) {
+		case first.path == path:
+			clash = first.joined && !isDir
+			first.isDir = isDir
+		case isDir && first.isDir:
+			first.joined = true
+		default:
+			clash = true
+		}
+		c.written[k] = first
+		if clash {
 			if c.count++; c.count == 1 {
 				c.example = strings.Clone(name)
 			}

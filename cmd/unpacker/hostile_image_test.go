@@ -270,6 +270,8 @@ func TestCLI_NamesThatClashAreRecordedAsOmitted(t *testing.T) {
 		"a whiteout":            {layers: [][]*tar.Header{{file("Dir/f")}, {file(".wh.dir")}}, clash: true, imageOnly: true},
 		"a directory last":      {layers: [][]*tar.Header{{file("Values"), dir("values")}}, clash: true, imageOnly: true},
 		"a file made directory": {layers: [][]*tar.Header{{dir("Values")}, {file("Values")}, {dir("values")}}, clash: true, imageOnly: true},
+		"joined, then deleted":  {layers: [][]*tar.Header{{file("D/a"), file("d/b")}, {file(".wh.D")}}, clash: true, imageOnly: true},
+		"joined, then replaced": {layers: [][]*tar.Header{{file("D/a"), file("d/b")}, {file("D")}}, clash: true, imageOnly: true},
 		"directories, listed":   {layers: [][]*tar.Header{{dir("D"), dir("d")}}},
 		"the same file twice":   {layers: [][]*tar.Header{{file("f"), file("f")}}},
 		"directories that join": {layers: [][]*tar.Header{{file("D/a"), file("d/b")}}},

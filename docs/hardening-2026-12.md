@@ -662,6 +662,11 @@ looked at the context between layers, and listing the layers parsed the manifest
 It is now parsed once for all, and the context is checked before each download starts.
 Test: `TestCLI_TimeoutStopsParsingForEveryLayer`.
 
+## F55: deleting one of two joined directories was not mentioned · Medium · closed (gap in F46 and F47)
+
+Where case is ignored `D/a` and `d/b` share a directory, so deleting or replacing `D` takes `d/b` too.
+Test: two more cases in `TestCLI_NamesThatClashAreRecordedAsOmitted`.
+
 ## Low, left open
 
 - On a file system that ignores case, a directory that once held a link still counts as holding one after
@@ -671,7 +676,7 @@ Test: `TestCLI_TimeoutStopsParsingForEveryLayer`.
 
 ## Where this ends
 
-Six scans were the limit, and none of them was clean, so the stop condition is not met. F47 to F54 have
+Six scans were the limit, and none of them was clean, so the stop condition is not met. F47 to F55 have
 their own tests and a green gate, but no independent reviewer has looked at the fixes. Most findings
 since scan 4 were in `measure.go`, which has to predict what umoci does. Limits inside umoci, or
 unpacking images without it, would remove the need to.
