@@ -42,7 +42,7 @@ func TestPull_StartsFromACleanOutputDir(t *testing.T) {
 			if _, err := Pull(context.Background(), cfg); err != nil {
 				t.Fatalf("Pull: %v", err)
 			}
-			if err := Unpack(context.Background(), cfg); err != nil {
+			if _, err := Unpack(context.Background(), cfg); err != nil {
 				t.Fatalf("Unpack: %v", err)
 			}
 			entries, err := os.ReadDir(filepath.Join(cfg.OutputDir, "image"))

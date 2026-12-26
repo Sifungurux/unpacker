@@ -442,3 +442,41 @@ Test: `TestCLI_PlatformIsCheckedWithoutAnIndex`.
 - Open: referrer `annotations` in `result.json` come from the listing, which no digest covers.
 - Open, unproven: umoci may read past the end of the tar, where a second zstd frame would escape the
   128 MiB window cap. The library's own 512 MiB cap still applies.
+
+# Scan 3
+
+A second fresh reviewer, also not shown this ledger, plus the static tools, which had nothing new.
+Tests are in `cmd/unpacker/hidden_cost_test.go`; each failed before its fix and passes after.
+
+## F31: thousands of empty layers exhausted memory · High · closed
+
+Declared sizes were the only bound on layers, and an empty layer is free by that measure.
+go-containerregistry starts a goroutine per layer that parses the whole manifest again. The review
+measured 795 MiB and 3.8 s, against a 300 ms deadline, for 4,000 layers; a 4 MiB manifest holds about
+48,000. A manifest may now list 1,000. Test: `TestCLI_LayerCountIsBounded`. F29's check for no layers
+now covers container images too: `TestCLI_ImageWithoutLayersIsRefused`.
+
+## F32: the referrers listing was kept in memory without a total · Medium · closed
+
+Pages were bounded one by one. Only type, digest and size are now kept, against one total of
+`--max-manifest-bytes`. Annotations in `result.json` come from the referrer's own manifest, which its
+digest covers, and count towards the same total. This closes the open Low from scan 2.
+Test: `TestCLI_ReferrerListingIsBoundedAndNotRecorded`.
+
+## F33: referrer files were not counted · Medium · closed
+
+20,001 two-byte files passed under `--max-entries 10`. Each blob now counts as an entry.
+Test: `TestCLI_ReferrerFilesCountAsEntries`.
+
+## F34: content could be missing from a successful run · Medium · closed
+
+Skipped links and unmatched layers were only in the log. `result.json` now lists them as `omitted`.
+Contiguous and GNU sparse files, which are regular files to other tools, were dropped with the links
+and are now extracted. Test: `TestCLI_OmittedContentIsRecorded`.
+
+## Low, open
+
+- An image whose config names no platform passes `--platform` with a warning only.
+- A referrer that is itself an index is kept as its `manifest.json`, without its children.
+- Removing an old `image/` does not stop at `--timeout`.
+- Parsing a manifest takes up to about 700 MiB at the 4 MiB limit (extrapolated by the review).

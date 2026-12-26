@@ -21,6 +21,10 @@ type Result struct {
 	Image     string     `json:"image"`
 	Digest    string     `json:"digest"`
 	Referrers []Referrer `json:"referrers"`
+	// Omitted says what the artifact held that is not in image/: links and
+	// devices, and layers that --mediatype left out. A successful run can still
+	// be an incomplete copy, and the log is not where a consumer looks.
+	Omitted []string `json:"omitted,omitempty"`
 	// Verification is nil when no verify flag was passed. That has to stay
 	// distinguishable from a failed verification: absent means nobody asked.
 	Verification *Verification `json:"verification,omitempty"`

@@ -263,7 +263,7 @@ func TestUnpack_ExtractsEveryMatchingLayer(t *testing.T) {
 		map[string]string{"layer1.tgz": one, "layer2.tgz": two})
 
 	cfg := &Config{OutputDir: outputDir, AllowedTypes: []string{"flux", "helm"}}
-	if err := Unpack(context.Background(), cfg); err != nil {
+	if _, err := Unpack(context.Background(), cfg); err != nil {
 		t.Fatalf("Unpack: %v", err)
 	}
 
@@ -293,7 +293,7 @@ func TestUnpack_LaterLayerWins(t *testing.T) {
 		map[string]string{"layer1.tgz": one, "layer2.tgz": two})
 
 	cfg := &Config{OutputDir: outputDir, AllowedTypes: []string{"flux"}}
-	if err := Unpack(context.Background(), cfg); err != nil {
+	if _, err := Unpack(context.Background(), cfg); err != nil {
 		t.Fatalf("Unpack: %v", err)
 	}
 
@@ -323,7 +323,7 @@ func TestUnpack_TotalLimitIsSharedAcrossLayers(t *testing.T) {
 		AllowedTypes: []string{"flux"},
 		Limits:       Limits{MaxTotalBytes: 600, MaxFileBytes: 500, MaxEntries: 10},
 	}
-	err := Unpack(context.Background(), cfg)
+	_, err := Unpack(context.Background(), cfg)
 	if err == nil {
 		t.Fatal("expected the shared byte budget to be exceeded across two layers")
 	}
@@ -378,7 +378,7 @@ func TestUnpack_FailureLeavesNoImageDir(t *testing.T) {
 		AllowedTypes: []string{"flux"},
 		Limits:       Limits{MaxTotalBytes: 600, MaxFileBytes: 500, MaxEntries: 10},
 	}
-	if err := Unpack(context.Background(), cfg); err == nil {
+	if _, err := Unpack(context.Background(), cfg); err == nil {
 		t.Fatal("expected the extraction to fail")
 	}
 
@@ -412,7 +412,7 @@ func TestUnpack_ReplacesPreviousOutput(t *testing.T) {
 	}
 
 	cfg := &Config{OutputDir: outputDir, AllowedTypes: []string{"flux"}}
-	if err := Unpack(context.Background(), cfg); err != nil {
+	if _, err := Unpack(context.Background(), cfg); err != nil {
 		t.Fatalf("Unpack: %v", err)
 	}
 

@@ -177,7 +177,9 @@ func parseLayers(manifestBytes []byte, reserved ...string) ([]layer, error) {
 // The output directory appears only once the unpack has fully succeeded: a
 // half-extracted image/ left behind by a failed run reads as a complete
 // artifact to anything that looks at the directory rather than the exit code.
-func Unpack(ctx context.Context, cfg *Config) error {
+//
+// omitted describes what the artifact held that is not in image/.
+func Unpack(ctx context.Context, cfg *Config) (omitted []string, err error) {
 	imageDir := filepath.Join(cfg.OutputDir, "image")
 	stagingDir := filepath.Join(cfg.OutputDir, ".image.staging")
 	previousDir := filepath.Join(cfg.OutputDir, ".image.previous")
@@ -186,13 +188,13 @@ func Unpack(ctx context.Context, cfg *Config) error {
 	// unpack into a directory that already exists.
 	for _, dir := range []string{stagingDir, previousDir} {
 		if err := RemoveTree(dir); err != nil {
-			return fmt.Errorf("clear %s: %w", filepath.Base(dir), err)
+			return nil, fmt.Errorf("clear %s: %w", filepath.Base(dir), err)
 		}
 	}
 
-	if err := unpackInto(ctx, cfg, stagingDir); err != nil {
+	if omitted, err = unpackInto(ctx, cfg, stagingDir); err != nil {
 		RemoveTree(stagingDir) //nolint:errcheck // already returning an error
-		return err
+		return nil, err
 	}
 
 	// The old tree is moved aside rather than deleted in place, so something
@@ -201,17 +203,17 @@ func Unpack(ctx context.Context, cfg *Config) error {
 	// tmp/ is deliberately left in place either way, for debugging.
 	if err := os.Rename(imageDir, previousDir); err != nil && !os.IsNotExist(err) {
 		RemoveTree(stagingDir) //nolint:errcheck // already returning an error
-		return fmt.Errorf("move previous image dir aside: %w", err)
+		return nil, fmt.Errorf("move previous image dir aside: %w", err)
 	}
 	if err := os.Rename(stagingDir, imageDir); err != nil {
 		os.Rename(previousDir, imageDir) //nolint:errcheck // best effort, already returning an error
 		RemoveTree(stagingDir)           //nolint:errcheck // same
-		return fmt.Errorf("publish image dir: %w", err)
+		return nil, fmt.Errorf("publish image dir: %w", err)
 	}
 	if err := RemoveTree(previousDir); err != nil {
 		log.Printf("warning: could not remove the previous image, left in %s: %v", previousDir, err)
 	}
-	return nil
+	return omitted, nil
 }
 
 // RemoveTree is os.RemoveAll for a tree umoci may have written. Images contain
@@ -230,7 +232,7 @@ func RemoveTree(dir string) error {
 	return os.RemoveAll(dir)
 }
 
-func unpackInto(ctx context.Context, cfg *Config, imageDir string) error {
+func unpackInto(ctx context.Context, cfg *Config, imageDir string) (omitted []string, err error) {
 	tmpDir := filepath.Join(cfg.OutputDir, "tmp")
 	// Resolved once here; everything below takes limits that are already
 	// defaulted, so no inner step can re-apply them to a running budget.
@@ -242,7 +244,7 @@ func unpackInto(ctx context.Context, cfg *Config, imageDir string) error {
 	manifestPath := filepath.Join(cfg.OutputDir, "manifest.json")
 	if data, err := os.ReadFile(manifestPath); err == nil {
 		if layers, err = parseLayers(data); err != nil {
-			return err
+			return nil, err
 		}
 		// Every matching layer is extracted, not just the first. An artifact
 		// can carry several blobs, and dropping the rest loses content with no
@@ -269,21 +271,31 @@ func unpackInto(ctx context.Context, cfg *Config, imageDir string) error {
 	// registry picks the names. It must not be able to turn extraction off.
 	if hasTar || hasBlobs || allowedArchive {
 		if len(allowed) > 0 {
-			if n := len(layers) - len(allowed); n > 0 {
-				log.Printf("warning: %d of %d layers do not match --mediatype and are not in image/", n, len(layers))
+			for _, l := range layers {
+				if !allowedMediaType(l.MediaType, cfg.AllowedTypes) {
+					omitted = append(omitted, fmt.Sprintf("layer %s: type %q does not match --mediatype", l.Digest, l.MediaType))
+				}
 			}
-			return extractLayers(ctx, tmpDir, imageDir, allowed, lim)
+			skipped, err := extractLayers(ctx, tmpDir, imageDir, allowed, lim)
+			if len(skipped) > 0 {
+				omitted = append(omitted, fmt.Sprintf("%d tar entries that are not files or directories: %s",
+					totalSkipped(skipped), describeSkipped(skipped)))
+			}
+			for _, o := range omitted {
+				log.Printf("warning: not in image/: %s", o)
+			}
+			return omitted, err
 		}
 		if err := measureLayers(ctx, tmpDir, layers, lim); err != nil {
-			return err
+			return nil, err
 		}
-		return runUmoci(ctx, tmpDir, imageDir)
+		return nil, runUmoci(ctx, tmpDir, imageDir)
 	}
 
 	if n := len(layers) - len(allowed); n > 0 {
 		log.Printf("warning: %d of %d layers do not match --mediatype; none is an archive, so all are copied as they are", n, len(layers))
 	}
-	return CopyFiles(ctx, tmpDir, imageDir, lim)
+	return nil, CopyFiles(ctx, tmpDir, imageDir, lim)
 }
 
 // allowedMediaType reports whether mediaType is covered by --mediatype.
@@ -330,9 +342,10 @@ func mediaTypeComponents(mediaType string) []string {
 // extractLayers extracts every allowed layer into imageDir in manifest order,
 // so a later layer overwrites an earlier one exactly as an image would.
 // lim must already be resolved by withDefaults.
-func extractLayers(ctx context.Context, tmpDir, imageDir string, layers []layer, lim Limits) error {
+func extractLayers(ctx context.Context, tmpDir, imageDir string, layers []layer, lim Limits) (skipped map[byte]int, err error) {
+	skipped = map[byte]int{}
 	if err := os.MkdirAll(imageDir, 0755); err != nil {
-		return fmt.Errorf("create image dir: %w", err)
+		return nil, fmt.Errorf("create image dir: %w", err)
 	}
 	// The budget is shared across layers: --max-total-bytes and --max-entries
 	// bound what the artifact expands to, not what each of its layers does.
@@ -340,11 +353,11 @@ func extractLayers(ctx context.Context, tmpDir, imageDir string, layers []layer,
 	for _, l := range layers {
 		src, err := blobPath(tmpDir, l)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		written, entries, err := extractTar(ctx, src, imageDir, budget)
+		written, entries, err := extractTar(ctx, src, imageDir, budget, skipped)
 		if err != nil {
-			return fmt.Errorf("extract layer %s: %w", l.Digest, err)
+			return nil, fmt.Errorf("extract layer %s: %w", l.Digest, err)
 		}
 		budget.MaxTotalBytes -= written
 		budget.MaxEntries -= entries
@@ -352,7 +365,7 @@ func extractLayers(ctx context.Context, tmpDir, imageDir string, layers []layer,
 	if len(layers) > 1 {
 		log.Printf("extracted %d layers", len(layers))
 	}
-	return nil
+	return skipped, nil
 }
 
 // blobPath finds where Pull put a layer's blob: in an OCI layout on the crane
@@ -406,14 +419,15 @@ func dirExists(path string) bool {
 // ExtractTar extracts a .tar.gz file to destDir, bounded by lim. A zero-value
 // lim resolves to the defaults. Exported for testing.
 func ExtractTar(ctx context.Context, tarPath, destDir string, lim Limits) error {
-	_, _, err := extractTar(ctx, tarPath, destDir, lim.withDefaults())
+	_, _, err := extractTar(ctx, tarPath, destDir, lim.withDefaults(), map[byte]int{})
 	return err
 }
 
 // extractTar is ExtractTar plus the bytes and entries used, so a caller
 // extracting several layers can share one budget between them. lim must
-// already be resolved by withDefaults.
-func extractTar(ctx context.Context, tarPath, destDir string, lim Limits) (total int64, entries int, err error) {
+// already be resolved by withDefaults. Entries of a kind that is never
+// extracted are counted in skipped.
+func extractTar(ctx context.Context, tarPath, destDir string, lim Limits, skipped map[byte]int) (total int64, entries int, err error) {
 	f, err := os.Open(tarPath)
 	if err != nil {
 		return 0, 0, fmt.Errorf("open tar: %w", err)
@@ -431,7 +445,6 @@ func extractTar(ctx context.Context, tarPath, destDir string, lim Limits) (total
 	tr := tar.NewReader(ctxReader{ctx, stream})
 	cleanDest := filepath.Clean(destDir) + string(os.PathSeparator)
 
-	skipped := map[byte]int{}
 	var previous []string
 
 	for {
@@ -469,7 +482,9 @@ func extractTar(ctx context.Context, tarPath, destDir string, lim Limits) (total
 			if err := os.MkdirAll(target, mode); err != nil {
 				return total, entries, err
 			}
-		case tar.TypeReg:
+		// The last two are regular files with content, by older names. Every
+		// other tool extracts them, so skipping them would lose data.
+		case tar.TypeReg, tar.TypeCont, tar.TypeGNUSparse:
 			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 				return total, entries, err
 			}
@@ -528,10 +543,6 @@ func extractTar(ctx context.Context, tarPath, destDir string, lim Limits) (total
 			// incomplete, so say so rather than dropping them silently.
 			skipped[hdr.Typeflag]++
 		}
-	}
-	if len(skipped) > 0 {
-		log.Printf("skipped %d unsupported tar entries (%s): only regular files and directories are extracted",
-			totalSkipped(skipped), describeSkipped(skipped))
 	}
 	return total, entries, nil
 }

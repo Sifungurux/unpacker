@@ -86,7 +86,7 @@ func TestUnpack_ImageLayersAreMeasuredBeforeUmoci(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cfg := pullImage(t, tc.layers...)
 			cfg.Limits = tc.lim
-			if err := Unpack(context.Background(), cfg); !errors.Is(err, ErrLimit) {
+			if _, err := Unpack(context.Background(), cfg); !errors.Is(err, ErrLimit) {
 				t.Errorf("error = %v, want a limit error", err)
 			}
 			if _, err := os.Stat(filepath.Join(cfg.OutputDir, "image")); !os.IsNotExist(err) {
@@ -171,7 +171,7 @@ func TestUnpack_OrdinaryImageStillUnpacks(t *testing.T) {
 	cfg := pullImage(t, tarOf(t, 2, []byte("hello")), tarOf(t, 0, nil))
 	// The artifact limits do not apply: images are routinely larger.
 	cfg.Limits = Limits{MaxTotalBytes: 1, MaxFileBytes: 1, MaxEntries: 1}
-	if err := Unpack(context.Background(), cfg); err != nil {
+	if _, err := Unpack(context.Background(), cfg); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(filepath.Join(cfg.OutputDir, "image", "f1")); string(got) != "hello" {
@@ -197,7 +197,7 @@ func TestUnpack_EntryLimitIsSharedAcrossLayers(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.Limits = Limits{MaxEntries: 10}
-	if err := Unpack(context.Background(), cfg); !errors.Is(err, ErrLimit) {
+	if _, err := Unpack(context.Background(), cfg); !errors.Is(err, ErrLimit) {
 		t.Errorf("error = %v, want the --max-entries limit across layers", err)
 	}
 }

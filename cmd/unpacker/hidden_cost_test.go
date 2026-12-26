@@ -1,7 +1,12 @@
 package main
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -10,6 +15,8 @@ import (
 
 	"github.com/Sifungurux/unpacker/internal/unpacker"
 )
+
+const chartType = "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
 
 func descriptor(mediaType string, d digest.Digest, size int) string {
 	return fmt.Sprintf(`{"mediaType":%q,"digest":%q,"size":%d}`, mediaType, d, size)
@@ -95,4 +102,42 @@ func TestCLI_ReferrerFilesCountAsEntries(t *testing.T) {
 		body: fmt.Appendf(nil, `{"schemaVersion":2,"manifests":[%s]}`,
 			descriptor(ocispec.MediaTypeImageManifest, digest.FromBytes(ref), len(ref)))}
 	assertLimit(t, runCLI("-p", "-k", "-o", t.TempDir(), "--with-referrers", "--max-entries", "20", r.addr+"/a:v1"))
+}
+
+// Whatever is left out of image/ has to be visible without reading the log.
+func TestCLI_OmittedContentIsRecorded(t *testing.T) {
+	r := newLyingRegistry(t)
+	var chart bytes.Buffer
+	gz := gzip.NewWriter(&chart)
+	tw := tar.NewWriter(gz)
+	for _, hdr := range []*tar.Header{
+		{Name: "contiguous", Typeflag: tar.TypeCont, Mode: 0644, Size: 4}, // a regular file to every other tool
+		{Name: "link", Typeflag: tar.TypeSymlink, Linkname: "contiguous"},
+	} {
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if hdr.Size > 0 {
+			tw.Write([]byte("text")) //nolint:errcheck // in memory
+		}
+	}
+	tw.Close()
+	gz.Close()
+	r.content["manifests/v1"] = served{contentType: ocispec.MediaTypeImageManifest,
+		body: manifestOf("application/vnd.cncf.helm.config.v1+json", r.blob([]byte("{}")), 2,
+			descriptor(chartType, r.blob(chart.Bytes()), chart.Len()),
+			descriptor("application/x-other", r.blob([]byte("other")), 5))}
+	out := t.TempDir()
+	if err := runCLI("-p", "-o", out, r.addr+"/a:v1"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(out, "image", "contiguous")); string(got) != "text" {
+		t.Errorf("contiguous file = %q, %v", got, err)
+	}
+	omitted := strings.Join(readResult(t, out).Omitted, "\n")
+	for _, want := range []string{"symlink x1", "application/x-other"} {
+		if !strings.Contains(omitted, want) {
+			t.Errorf("omitted = %q, want it to mention %q", omitted, want)
+		}
+	}
 }

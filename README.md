@@ -395,6 +395,10 @@ if you need that gap closed.
 A trusted root with neither a Rekor log nor a timestamp authority is refused
 outright: nothing would attest to the signature at all.
 
+## Incomplete output
+
+A run can succeed without `image/` holding everything the artifact did. Links and devices in an artifact's archives are never extracted, and layers that do not match `--mediatype` are left out. `result.json` then has an `omitted` list saying what is missing. Check it if you treat `image/` as the whole artifact. Container images are unpacked by `umoci` and do keep their links.
+
 ## Exit codes
 
 A scheduled run can branch on why it failed without parsing stderr.

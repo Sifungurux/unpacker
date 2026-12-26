@@ -54,7 +54,7 @@ func TestUnpack_FirstFileDoesNotDecideTheRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Both layers claim to be archives and one is not, so this is an error.
-	if err := Unpack(context.Background(), cfg); err == nil {
+	if _, err := Unpack(context.Background(), cfg); err == nil {
 		t.Error("an archive was published without being unpacked, and reported as success")
 	}
 }

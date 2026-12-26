@@ -188,7 +188,7 @@ func rootCmd() *cobra.Command {
 				}
 			}
 
-			if err := unpacker.Unpack(ctx, cfg); err != nil {
+			if result.Omitted, err = unpacker.Unpack(ctx, cfg); err != nil {
 				return fail("unpack", err)
 			}
 

@@ -28,7 +28,7 @@ func TestUnpack_ReplacesAnImageWithReadOnlyDirs(t *testing.T) {
 		t.Cleanup(func() { os.Chmod(locked, 0755) }) //nolint:errcheck // gone when the test passes
 	}
 
-	if err := Unpack(context.Background(), &Config{OutputDir: out, AllowedTypes: []string{"flux"}}); err != nil {
+	if _, err := Unpack(context.Background(), &Config{OutputDir: out, AllowedTypes: []string{"flux"}}); err != nil {
 		t.Fatalf("Unpack: %v", err)
 	}
 	entries, err := os.ReadDir(filepath.Join(out, "image"))

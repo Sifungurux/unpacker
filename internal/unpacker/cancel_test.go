@@ -37,7 +37,7 @@ func TestUnpack_StopsWhenCancelled(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
-			if err := Unpack(ctx, &Config{OutputDir: out, AllowedTypes: tc.allowed}); !errors.Is(err, context.Canceled) {
+			if _, err := Unpack(ctx, &Config{OutputDir: out, AllowedTypes: tc.allowed}); !errors.Is(err, context.Canceled) {
 				t.Errorf("error = %v, want context.Canceled", err)
 			}
 			for _, dir := range []string{"image", ".image.staging"} {
