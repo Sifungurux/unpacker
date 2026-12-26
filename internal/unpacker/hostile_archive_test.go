@@ -39,3 +39,20 @@ func TestExtractTar_CountsImpliedDirectories(t *testing.T) {
 		t.Errorf("created %d paths with a limit of 200, error %v", created, err)
 	}
 }
+
+// Which file sorts first is up to the registry, so it must not decide whether
+// a matching archive is unpacked or copied as it is.
+func TestUnpack_FirstFileDoesNotDecideTheRoute(t *testing.T) {
+	manifest, blobs := artifactOf(t,
+		testLayer{title: "!readme", content: []byte("hello")},
+		testLayer{title: "chart.tgz", content: tarGzBytes(t, "inside.txt", "content")})
+	cfg, _ := orasTestConfig(t, hostileRegistry(t, manifest, blobs)+"/test/route:v1")
+	cfg.AllowedTypes = []string{"flux"}
+	if _, err := Pull(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	// Both layers claim to be archives and one is not, so this is an error.
+	if err := Unpack(context.Background(), cfg); err == nil {
+		t.Error("an archive was published without being unpacked, and reported as success")
+	}
+}

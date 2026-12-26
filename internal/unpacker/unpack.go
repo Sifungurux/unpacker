@@ -223,6 +223,7 @@ func unpackInto(ctx context.Context, cfg *Config, imageDir string) error {
 	lim := cfg.Limits.withDefaults()
 
 	var layers, allowed []layer
+	allowedArchive := false
 
 	manifestPath := filepath.Join(cfg.OutputDir, "manifest.json")
 	if data, err := os.ReadFile(manifestPath); err == nil {
@@ -235,6 +236,9 @@ func unpackInto(ctx context.Context, cfg *Config, imageDir string) error {
 		for _, l := range layers {
 			if allowedMediaType(l.MediaType, cfg.AllowedTypes) {
 				allowed = append(allowed, l)
+				if path, err := blobPath(tmpDir, l); err == nil && isArchive(path) {
+					allowedArchive = true
+				}
 			}
 		}
 	} else {
@@ -247,8 +251,13 @@ func unpackInto(ctx context.Context, cfg *Config, imageDir string) error {
 
 	// hasTar: oras file store saved blob by annotated filename (e.g. chart-1.0.0.tgz)
 	// hasBlobs: OCI layout with blobs/sha256/ structure (crane output or oras with digest naming)
-	if hasTar || hasBlobs {
+	// allowedArchive: hasTar looks at one file, whichever sorts first, and the
+	// registry picks the names. It must not be able to turn extraction off.
+	if hasTar || hasBlobs || allowedArchive {
 		if len(allowed) > 0 {
+			if n := len(layers) - len(allowed); n > 0 {
+				log.Printf("warning: %d of %d layers do not match --mediatype and are not in image/", n, len(layers))
+			}
 			return extractLayers(ctx, tmpDir, imageDir, allowed, lim)
 		}
 		if err := measureLayers(ctx, tmpDir, layers, lim); err != nil {
@@ -357,15 +366,19 @@ func firstFileIsArchive(dir string) bool {
 		if e.IsDir() {
 			continue
 		}
-		f, err := os.Open(filepath.Join(dir, e.Name()))
-		if err != nil {
-			return false
-		}
-		_, kind := sniffCompression(bufio.NewReader(f))
-		f.Close()
-		return kind != compressionUnknown
+		return isArchive(filepath.Join(dir, e.Name()))
 	}
 	return false
+}
+
+func isArchive(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	_, kind := sniffCompression(bufio.NewReader(f))
+	return kind != compressionUnknown
 }
 
 func dirExists(path string) bool {
