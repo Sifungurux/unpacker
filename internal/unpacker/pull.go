@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/crane"
@@ -545,12 +546,7 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve image digest: %w", err)
 	}
-	// Likewise: this is what the layers parse, see maxParsed.
-	served, err := img.RawManifest()
-	if err != nil {
-		return "", fmt.Errorf("read manifest: %w", err)
-	}
-	img = ociImage{img}
+	img = ociImage{img, &sync.Mutex{}}
 
 	// crane.Pull is lazy — it has the manifest and none of the blobs, so the
 	// declared sizes are known here and the bytes are not yet on disk.
@@ -563,14 +559,6 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 	}
 	if n := len(manifest.Layers); n > maxLayers {
 		return "", tooManyLayers(n)
-	}
-	// AppendImage has every layer parse the whole manifest for itself, all at
-	// once, which takes about six times its size in memory. An image of 127
-	// layers, Docker's maximum, gets there with a manifest of 500 KiB, and
-	// ordinary manifests are a hundredth of that.
-	const maxParsed = 64 << 20
-	if len(served)*len(manifest.Layers) > maxParsed {
-		return "", limitErrorf("a manifest of %d bytes is too large for an image of %d layers", len(served), len(manifest.Layers))
 	}
 	budget := newDownloadBudget(cfg.Limits)
 	if err := budget.chargeMetadata(ocispec.Descriptor{
@@ -653,6 +641,36 @@ func checkPlatform(img v1.Image, platform string) error {
 // blob content is rewritten.
 type ociImage struct {
 	v1.Image
+	parsing *sync.Mutex
+}
+
+// Layers has the layers take turns where go-containerregistry parses the whole
+// manifest again for each. They are written all at once, and a registry can make
+// a manifest that takes a hundred times its size in memory.
+func (o ociImage) Layers() ([]v1.Layer, error) {
+	layers, err := o.Image.Layers()
+	for i := range layers {
+		layers[i] = politeLayer{layers[i], o.parsing}
+	}
+	return layers, err
+}
+
+type politeLayer struct {
+	v1.Layer
+	parsing *sync.Mutex
+}
+
+func (l politeLayer) Size() (int64, error) {
+	l.parsing.Lock()
+	defer l.parsing.Unlock()
+	return l.Layer.Size()
+}
+
+// Compressed only starts the download in turn. Reading it is not held up.
+func (l politeLayer) Compressed() (io.ReadCloser, error) {
+	l.parsing.Lock()
+	defer l.parsing.Unlock()
+	return l.Layer.Compressed()
 }
 
 func (o ociImage) MediaType() (types.MediaType, error) {

@@ -9,8 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 	digest "github.com/opencontainers/go-digest"
@@ -301,43 +303,63 @@ func TestCLI_NamesThatClashAreRecordedAsOmitted(t *testing.T) {
 	}
 }
 
-// go-containerregistry parses the manifest again for every layer, all of them
-// at once, so either limit alone lets the two multiply.
-func TestCLI_ManifestSizeTimesLayersIsBounded(t *testing.T) {
-	image := func(r *lyingRegistry, layers, padding int, after string) {
-		layer := plainTar(t, &tar.Header{Name: "f", Mode: 0644})
-		var blobs [][]byte
-		for range layers {
-			blobs = append(blobs, layer)
-		}
-		r.imageOf(ocispec.MediaTypeImageLayer, blobs, blobs)
-		var keys strings.Builder
-		for i := 0; keys.Len() < padding; i++ {
-			fmt.Fprintf(&keys, `"%x":"",`, i)
-		}
-		m := r.content["manifests/v1"]
-		m.body = append(m.body[:len(m.body)-1], `,"annotations":{`+strings.TrimSuffix(keys.String(), ",")+`}`+after+`}`...)
-		r.content["manifests/v1"] = m
+// go-containerregistry parses the manifest again for every layer. Doing that for
+// all of them at once let two limits multiply: the size and the layer count.
+func TestCLI_LayersDoNotEachHoldTheManifest(t *testing.T) {
+	requireUmoci(t)
+	var keys strings.Builder
+	for i := 0; keys.Len() < 1<<20; i++ {
+		fmt.Fprintf(&keys, `"%x":"",`, i)
 	}
-	// The second is only large as it was sent, and that is what gets parsed.
-	for name, after := range map[string]string{"both large": "", "large until parsed": `,"annotations":null`} {
+	annotations := `"annotations":{` + strings.TrimSuffix(keys.String(), ",") + `},`
+	for name, tc := range map[string]struct {
+		layers int
+		first  string // what comes first in the manifest
+	}{
+		"many keys":                {100, annotations},
+		"many keys, then replaced": {100, strings.TrimSuffix(annotations, ",") + `,"annotations":null,`},
+		// Two bytes that become a descriptor, in a list that is then replaced.
+		"many empty layers, then replaced": {30, `"layers":[` + strings.Repeat("{},", 700_000) + `{}],`},
+	} {
 		t.Run(name, func(t *testing.T) {
 			r := newLyingRegistry(t)
-			image(r, 100, 1<<20, after)
-			out := t.TempDir()
-			err := runCLI("-p", "-o", out, r.addr+"/a:v1")
-			assertNoImage(t, out, err)
-			assertLimit(t, err)
+			layer := plainTar(t, &tar.Header{Name: "f", Mode: 0644})
+			var blobs [][]byte
+			for range tc.layers {
+				blobs = append(blobs, layer)
+			}
+			r.imageOf(ocispec.MediaTypeImageLayer, blobs, blobs)
+			m := r.content["manifests/v1"]
+			m.body = append([]byte("{"+tc.first), m.body[1:]...)
+			r.content["manifests/v1"] = m
+
+			var peak uint64
+			stop, stopped := make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(stopped)
+				for {
+					var mem runtime.MemStats
+					runtime.ReadMemStats(&mem)
+					peak = max(peak, mem.HeapAlloc)
+					select {
+					case <-stop:
+						return
+					case <-time.After(2 * time.Millisecond):
+					}
+				}
+			}()
+			err := runCLI("-p", "-o", t.TempDir(), r.addr+"/a:v1")
+			close(stop)
+			<-stopped
+			t.Logf("peak heap %d MiB", peak>>20)
+			if err != nil {
+				t.Error(err)
+			}
+			if peak > 600<<20 {
+				t.Errorf("used %d MiB for a manifest of %d KiB", peak>>20, len(m.body)>>10)
+			}
 		})
 	}
-	t.Run("as many layers as Docker makes", func(t *testing.T) {
-		requireUmoci(t)
-		r := newLyingRegistry(t)
-		image(r, 127, 30<<10, "")
-		if err := runCLI("-p", "-o", t.TempDir(), r.addr+"/a:v1"); err != nil {
-			t.Errorf("an ordinary image was refused: %v", err)
-		}
-	})
 }
 
 // The names of extended attributes end up on disk as much as their values.

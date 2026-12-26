@@ -646,16 +646,25 @@ Found by the automated review of F49. It measured the manifest after normalising
 later duplicate key overwrites, while the library parses the one the registry sent.
 Test: the "large until parsed" case of `TestCLI_ManifestSizeTimesLayersIsBounded`.
 
+## F53: bytes do not bound what parsing takes · Medium · closed (gap in F49 and F52)
+
+Also from the automated review. `{}` in a list of layers is 2 bytes and becomes a descriptor of over 100, so
+30 layers with a 2 MiB manifest still took 5.8 GB. The limit of F49 is gone. Instead the layers take
+turns parsing, which leaves one parsed manifest at a time: 403 MB for the same image.
+Test: `TestCLI_LayersDoNotEachHoldTheManifest`, which measures memory. It replaces
+`TestCLI_ManifestSizeTimesLayersIsBounded`, whose cases it keeps: that one asserted the refusal, and
+those images are now unpacked.
+
 ## Low, left open
 
 - On a file system that ignores case, a directory that once held a link still counts as holding one after
   the link is deleted, so another spelling of it is refused (since F48). Fails closed.
-- The limits on memory have no flags: 256 MiB for links, 1 GiB for a layer's paths, 64 MiB for manifest
-  size times layers, 1,000 layers, 2 GiB for zstd. An honest image that is over one cannot be unpacked.
+- The limits on memory have no flags: 256 MiB for links, 1 GiB for a layer's paths,
+  1,000 layers, 2 GiB for zstd. An honest image that is over one cannot be unpacked.
 
 ## Where this ends
 
-Six scans were the limit, and none of them was clean, so the stop condition is not met. F47 to F52 have
+Six scans were the limit, and none of them was clean, so the stop condition is not met. F47 to F53 have
 their own tests and a green gate, but no independent reviewer has looked at the fixes. Most findings
 since scan 4 were in `measure.go`, which has to predict what umoci does. Limits inside umoci, or
 unpacking images without it, would remove the need to.
