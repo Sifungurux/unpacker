@@ -261,7 +261,6 @@ func unpackInto(ctx context.Context, cfg *Config, imageDir string) (omitted []st
 	lim := cfg.Limits.withDefaults()
 
 	var layers, allowed []layer
-	allowedArchive := false
 
 	manifestPath := filepath.Join(cfg.OutputDir, "manifest.json")
 	if data, err := os.ReadFile(manifestPath); err == nil {
@@ -274,9 +273,6 @@ func unpackInto(ctx context.Context, cfg *Config, imageDir string) (omitted []st
 		for _, l := range layers {
 			if allowedMediaType(l.MediaType, cfg.AllowedTypes) {
 				allowed = append(allowed, l)
-				if path, err := blobPath(tmpDir, l); err == nil && isArchive(path) {
-					allowedArchive = true
-				}
 			}
 		}
 	} else {
@@ -284,14 +280,12 @@ func unpackInto(ctx context.Context, cfg *Config, imageDir string) (omitted []st
 	}
 
 	blobsDir := filepath.Join(tmpDir, "blobs", "sha256")
-	hasTar := firstFileIsArchive(tmpDir)
+	hasTar := hasArchive(tmpDir)
 	hasBlobs := dirExists(blobsDir)
 
 	// hasTar: oras file store saved blob by annotated filename (e.g. chart-1.0.0.tgz)
 	// hasBlobs: OCI layout with blobs/sha256/ structure (crane output or oras with digest naming)
-	// allowedArchive: hasTar looks at one file, whichever sorts first, and the
-	// registry picks the names. It must not be able to turn extraction off.
-	if hasTar || hasBlobs || allowedArchive {
+	if hasTar || hasBlobs {
 		if len(allowed) > 0 {
 			for _, l := range layers {
 				if !allowedMediaType(l.MediaType, cfg.AllowedTypes) {
@@ -416,10 +410,11 @@ func blobPath(tmpDir string, l layer) (string, error) {
 	return "", fmt.Errorf("no blob on disk for layer %s", l.Digest)
 }
 
-// firstFileIsArchive reports whether the first regular file in dir looks like
-// an archive this package can extract. It is a routing hint only — what gets
-// extracted comes from the manifest.
-func firstFileIsArchive(dir string) bool {
+// hasArchive reports whether any regular file in dir looks like an archive this
+// package can extract. Any, and not the first: the registry picks the names, and
+// must not be able to turn extraction off with them. It is a routing hint only
+// — what gets extracted comes from the manifest.
+func hasArchive(dir string) bool {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return false
@@ -428,7 +423,9 @@ func firstFileIsArchive(dir string) bool {
 		if e.IsDir() {
 			continue
 		}
-		return isArchive(filepath.Join(dir, e.Name()))
+		if isArchive(filepath.Join(dir, e.Name())) {
+			return true
+		}
 	}
 	return false
 }

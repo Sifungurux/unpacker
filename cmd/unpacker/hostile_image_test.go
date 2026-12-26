@@ -3,6 +3,7 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"fmt"
 	"io/fs"
 	"os"
@@ -215,5 +216,33 @@ func TestCLI_DeviceNodesAreRecordedAsOmitted(t *testing.T) {
 	}
 	if got := readResult(t, out).Omitted; len(got) != 1 || !strings.Contains(got[0], "block device x1") {
 		t.Errorf("omitted = %q, want the block device", got)
+	}
+}
+
+func gzipOf(t *testing.T, content []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	w.Write(content) //nolint:errcheck // in memory
+	w.Close()
+	return buf.Bytes()
+}
+
+// The registry picks the names, so it must not matter which one sorts first.
+func TestCLI_FileNamesDoNotDecideWhatIsAnArchive(t *testing.T) {
+	archive := gzipOf(t, plainTar(t, &tar.Header{Name: "inner", Mode: 0644}))
+	for _, name := range []string{"0.txt", "z.txt"} {
+		t.Run(name, func(t *testing.T) {
+			r := newLyingRegistry(t)
+			titled := func(mediaType, title string, body []byte) string {
+				return fmt.Sprintf(`{"mediaType":%q,"digest":%q,"size":%d,"annotations":{"org.opencontainers.image.title":%q}}`,
+					mediaType, r.blob(body), len(body), title)
+			}
+			r.content["manifests/v1"] = served{contentType: ocispec.MediaTypeImageManifest,
+				body: manifestOf("application/vnd.example.config", r.blob([]byte("{}")), 2,
+					titled("application/vnd.example.content.v1.tar+gzip", "app.tgz", archive), titled("text/plain", name, []byte("hi")))}
+			out := t.TempDir()
+			assertNoImage(t, out, runCLI("-p", "-k", "-o", out, r.addr+"/a:v1"))
+		})
 	}
 }

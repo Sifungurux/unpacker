@@ -576,3 +576,10 @@ Unicode's full case folding leaves them alone, a Mac's file system does not, so 
 reached under a name the measuring did not know: 50,751 entries under a limit worth 1,000.
 Test: `TestSpelling_CoversWhatThisFileSystemFolds` creates every letter and symbol that has a chance
 of colliding and compares with what the file system does. It skips where case matters.
+
+## F45: a file name still decided whether an archive was unpacked · Medium · closed (gap in F24)
+
+With no layer matching `--mediatype`, only the file that sorts first was looked at. An archive next to
+a `0.txt` was copied as it was, exit 0, while the log said there was no archive; next to a `z.txt` it
+was refused. Now every file is looked at, and both are refused, as on the crane path.
+Test: `TestCLI_FileNamesDoNotDecideWhatIsAnArchive`.
