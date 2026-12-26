@@ -250,6 +250,7 @@ func TestCLI_FileNamesDoNotDecideWhatIsAnArchive(t *testing.T) {
 // Where case is ignored one of these overwrites, or deletes, the other.
 func TestCLI_NamesThatClashAreRecordedAsOmitted(t *testing.T) {
 	file := func(name string) *tar.Header { return &tar.Header{Name: name, Mode: 0644} }
+	dir := func(name string) *tar.Header { return &tar.Header{Name: name, Mode: 0755, Typeflag: tar.TypeDir} }
 	probe := t.TempDir()
 	if err := os.WriteFile(filepath.Join(probe, "probe"), nil, 0644); err != nil {
 		t.Fatal(err)
@@ -265,6 +266,9 @@ func TestCLI_NamesThatClashAreRecordedAsOmitted(t *testing.T) {
 		"files in two layers":   {layers: [][]*tar.Header{{file("Values")}, {file("values")}}, clash: true},
 		"files in a directory":  {layers: [][]*tar.Header{{file("D/f"), file("d/f")}}, clash: true},
 		"a whiteout":            {layers: [][]*tar.Header{{file("Dir/f")}, {file(".wh.dir")}}, clash: true, imageOnly: true},
+		"a directory last":      {layers: [][]*tar.Header{{file("Values"), dir("values")}}, clash: true, imageOnly: true},
+		"a file made directory": {layers: [][]*tar.Header{{dir("Values")}, {file("Values")}, {dir("values")}}, clash: true, imageOnly: true},
+		"directories, listed":   {layers: [][]*tar.Header{{dir("D"), dir("d")}}},
 		"the same file twice":   {layers: [][]*tar.Header{{file("f"), file("f")}}},
 		"directories that join": {layers: [][]*tar.Header{{file("D/a"), file("d/b")}}},
 	} {

@@ -370,9 +370,14 @@ func spellingOf(p string) (s spelling) {
 // an image can have millions of paths.
 type nameClashes struct {
 	seed    maphash.Seed
-	written map[uint64]uint64 // how a path was first written, by its spelling
+	written map[uint64]writtenAs // how a path was first written, by its spelling
 	count   int
 	example string
+}
+
+type writtenAs struct {
+	path  uint64
+	isDir bool
 }
 
 // newNameClashes returns nil, on which every method does nothing, if the file
@@ -382,11 +387,11 @@ func newNameClashes(dir string) (*nameClashes, error) {
 	if err != nil || !ignoresCase {
 		return nil, err
 	}
-	return &nameClashes{seed: maphash.MakeSeed(), written: map[uint64]uint64{}}, nil
+	return &nameClashes{seed: maphash.MakeSeed(), written: map[uint64]writtenAs{}}, nil
 }
 
 // add records an absolute path, and returns about how much memory that took.
-// Directories do not clash, they join. After a directory is deleted by a later
+// Two directories do not clash, they join. After a directory is deleted by a later
 // layer its files still count, so for an image this can say too much.
 func (c *nameClashes) add(name string, isDir bool) (kept int) {
 	if c == nil {
@@ -394,11 +399,14 @@ func (c *nameClashes) add(name string, isDir bool) (kept int) {
 	}
 	eachPrefix(name, true, func(p string, key spelling) {
 		k, path := maphash.Bytes(c.seed, key[:]), maphash.String(c.seed, p)
+		isDir := isDir || p != name
 		first, ok := c.written[k]
 		if !ok {
-			c.written[k] = path
-			kept += 40
-		} else if first != path && p == name && !isDir {
+			c.written[k] = writtenAs{path, isDir}
+			kept += 60
+		} else if first.path == path {
+			c.written[k] = writtenAs{path, isDir}
+		} else if !(isDir && first.isDir) {
 			if c.count++; c.count == 1 {
 				c.example = strings.Clone(name)
 			}

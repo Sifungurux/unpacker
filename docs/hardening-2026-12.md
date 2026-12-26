@@ -603,3 +603,13 @@ Test: `TestCLI_NamesThatClashAreRecordedAsOmitted`.
 - Known: the Rekor v1 without TSA case (F26).
 
 On real images F46 is common: on a Mac, `python:3.13` and `node:22` each lose 10 files this way.
+
+# Scan 6
+
+The last one allowed. The static tools had nothing new. The automated review of the scan 5 commits found
+F47, and a fifth fresh reviewer found F48 to F51. Not clean.
+
+## F47: a directory that replaced a file was not mentioned · Medium · closed (gap in F46)
+
+F46 only looked at files arriving last. Where case is ignored, a directory `values` also replaces a file
+`Values`. Test: two more cases in `TestCLI_NamesThatClashAreRecordedAsOmitted`.
