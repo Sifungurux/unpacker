@@ -52,7 +52,7 @@ Resolved in this order:
 
 The unprefixed `USERNAME` / `PASSWORD` still work but warn: Windows sets `USERNAME` for every login session and many CI images export both, so unpacker could otherwise pick up an unrelated value and send it to a registry.
 
-`--insecure` means two different things depending on which path the manifest routes to: plain HTTP (no TLS at all) on the oras path, and unverified TLS on the crane path. Credentials, from the environment or from `--config`, are **refused over both** — `--insecure` alone will not send a password to a registry that has not proved who it is. Add `--insecure-allow-credentials` when the target really is your own test registry. The same goes for localhost and private-range registries served over plain HTTP, even without `--insecure`. They are scoped to the registry parsed out of the reference, so they are never offered to another host.
+`--insecure` means two different things depending on which path the manifest routes to: plain HTTP (no TLS at all) on the oras path, and unverified TLS on the crane path. Credentials, from the environment or from `--config`, are **refused over both** — `--insecure` alone will not send a password to a registry that has not proved who it is. Add `--insecure-allow-credentials` when the target really is your own test registry. The same goes for localhost and private-range registries served over plain HTTP, even without `--insecure`. They are scoped to the registry parsed out of the reference, so a redirect does not carry them to another host. The one exception is how registries work: if the registry names a token service, on whichever host, it is sent the credentials, over HTTPS unless you allowed otherwise.
 
 ### Media type matching
 
@@ -399,6 +399,8 @@ outright: nothing would attest to the signature at all.
 ## Incomplete output
 
 A run can succeed without `image/` holding everything the artifact did. Links and devices in an artifact's archives are never extracted, and layers that do not match `--mediatype` are left out. `result.json` then has an `omitted` list saying what is missing. Check it if you treat `image/` as the whole artifact. Container images are unpacked by `umoci` and do keep their links; device nodes become empty files, and are listed.
+
+On a file system that ignores case, such as a Mac's, files like `PAM.7.gz` and `pam.7.gz` replace each other. That is listed too, and is common: `python:3.13` has ten.
 
 ## Exit codes
 

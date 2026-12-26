@@ -412,7 +412,7 @@ func (c *nameClashes) omitted() []string {
 	if c == nil || c.count == 0 {
 		return nil
 	}
-	return []string{fmt.Sprintf("%d files, or as many others that they replaced: this file system ignores the difference between their names, which is usually case (first: %q)", c.count, c.example)}
+	return []string{fmt.Sprintf("%d files replaced another whose name this file system takes for the same, usually because it ignores case (first: %q)", c.count, c.example)}
 }
 
 // dirIgnoresCase reports whether two spellings can be one file in dir: in

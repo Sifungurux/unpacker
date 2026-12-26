@@ -598,6 +598,8 @@ Test: `TestCLI_NamesThatClashAreRecordedAsOmitted`.
 - Open: on a file system that ignores case, an image with directories like `terminfo/A` and
   `terminfo/a` is refused if one of them holds a link.
 - Open: removing a very large staging tree after `--timeout` is not itself under the timeout.
-- Open: the README says credentials are never offered to another host; both clients do send them to the
-  HTTPS token service the registry names, as the protocol intends.
+- Fixed: the README said credentials are never offered to another host; both clients do send them to
+  the token service the registry names, as the protocol intends.
 - Known: the Rekor v1 without TSA case (F26).
+
+On real images F46 is common: on a Mac, `python:3.13` and `node:22` each lose 10 files this way.
