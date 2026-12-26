@@ -336,3 +336,23 @@ func TestCLI_ManifestSizeTimesLayersIsBounded(t *testing.T) {
 		}
 	})
 }
+
+// The names of extended attributes end up on disk as much as their values.
+func TestCLI_AttributeNamesCountTowardsTheImageLimit(t *testing.T) {
+	requireUmoci(t)
+	var headers []*tar.Header
+	for i := range 20 {
+		hdr := &tar.Header{Name: fmt.Sprintf("f%d", i), Mode: 0644, PAXRecords: map[string]string{}}
+		for a := range 6000 {
+			hdr.PAXRecords[fmt.Sprintf("SCHILY.xattr.user.%05d%s", a, strings.Repeat("n", 100))] = "v"
+		}
+		headers = append(headers, hdr)
+	}
+	r := newLyingRegistry(t)
+	layer := plainTar(t, headers...)
+	r.imageOf(ocispec.MediaTypeImageLayer, [][]byte{layer}, [][]byte{layer})
+	out := t.TempDir()
+	err := runCLI("-p", "-o", out, "--max-image-bytes", "1048576", r.addr+"/a:v1") // the names are 13 MB
+	assertNoImage(t, out, err)
+	assertLimit(t, err)
+}

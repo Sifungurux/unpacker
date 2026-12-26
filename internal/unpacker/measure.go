@@ -202,8 +202,8 @@ func (m *imageMeter) entry(hdr *tar.Header) error {
 		return limitErrorf("the image's paths take more than %d bytes to keep track of", maxKept)
 	}
 	m.remaining -= int64(len(hdr.Name) + len(hdr.Linkname))
-	for _, v := range hdr.PAXRecords {
-		m.remaining -= int64(len(v))
+	for k, v := range hdr.PAXRecords { // extended attributes, mostly
+		m.remaining -= int64(len(k) + len(v))
 	}
 	// Before anything takes them apart. Nothing this long can be created.
 	if len(hdr.Name) > maxPath || len(hdr.Linkname) > maxPath {

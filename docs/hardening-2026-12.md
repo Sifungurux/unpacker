@@ -626,3 +626,8 @@ and four deliberate mistakes were each caught. Test: `TestImageMeter_ReplacingLi
 go-containerregistry has every layer parse the whole manifest, all at once. 400 layers with a 1 MiB
 manifest took 2.5 GB; the limits allowed 1,000 with 4 MiB. The two multiplied may now be at most 64 MiB.
 Test: `TestCLI_ManifestSizeTimesLayersIsBounded`.
+
+## F50: names of extended attributes were not counted · Medium · closed
+
+Only their values were charged to `--max-image-bytes`, and files can have thousands. The reviewer used
+113 MiB of disk under a limit of 1 MiB. Test: `TestCLI_AttributeNamesCountTowardsTheImageLimit`.
