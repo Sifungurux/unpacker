@@ -1,8 +1,10 @@
 version: 2
 
+# Checks the modules the test job built with. `go mod tidy` here would let the
+# release resolve a different set from the one that was tested.
 before:
   hooks:
-    - go mod tidy
+    - go mod verify
 
 builds:
   - id: unpacker
@@ -27,6 +29,13 @@ archives:
 
 checksum:
   name_template: checksums.txt
+
+# Keyless, from the release workflow. Signing the checksums covers every archive.
+signs:
+  - cmd: cosign
+    artifacts: checksum
+    signature: "${artifact}.sigstore.json"
+    args: [sign-blob, --yes, "--bundle=${signature}", "${artifact}"]
 
 changelog:
   sort: asc
