@@ -1,6 +1,7 @@
 package unpacker
 
 import (
+	"context"
 	"crypto"
 	"crypto/x509"
 	"encoding/hex"
@@ -27,6 +28,10 @@ import (
 // cosign's legacy sha256-<hex>.sig tag scheme is not consulted, so a signature
 // pushed that way reads as absent — a refused pull rather than a false pass.
 const CosignBundleArtifactType = "application/vnd.dev.sigstore.bundle.v0.3+json"
+
+// cosignSignPredicateType is what cosign v3 puts in the statement it signs for
+// an image, as opposed to an attestation about one.
+const cosignSignPredicateType = "https://sigstore.dev/cosign/sign/v1"
 
 // VerifyConfig is the verification half of Config. The zero value means no
 // verification was requested, which must stay distinguishable from "verified"
@@ -88,6 +93,26 @@ type Verification struct {
 	Error           string   `json:"error,omitempty"`
 }
 
+// Record is the verification result before anything has been checked, or nil
+// when nobody asked. Every outcome starts from it, so a run that fails early
+// still says that verification was requested and did not happen.
+func (v VerifyConfig) Record() *Verification {
+	if !v.Requested() {
+		return nil
+	}
+	rec := &Verification{
+		Mode:       "keyless",
+		Identity:   v.CosignIdentity,
+		OIDCIssuer: v.CosignOIDCIssuer,
+		KeyPath:    v.CosignKeyPath,
+		Bundles:    []string{},
+	}
+	if v.CosignKeyPath != "" {
+		rec.Mode = "key"
+	}
+	return rec
+}
+
 // trustedMaterial resolves what unpacker will trust, and names the source for
 // result.json. Precedence: an explicit file, then a TUF repository, then the
 // public good instance.
@@ -129,6 +154,31 @@ func trustedMaterial(v VerifyConfig) (root.TrustedMaterial, string, error) {
 	}
 }
 
+// trustedMaterialWithin is trustedMaterial bounded by ctx. The TUF client takes
+// no context, so its fetch is abandoned rather than cancelled; the process is
+// about to exit in that case.
+func trustedMaterialWithin(ctx context.Context, v VerifyConfig) (root.TrustedMaterial, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", fmt.Errorf("resolve trust material: %w", err)
+	}
+	type resolved struct {
+		tm     root.TrustedMaterial
+		source string
+		err    error
+	}
+	done := make(chan resolved, 1)
+	go func() {
+		tm, source, err := trustedMaterial(v)
+		done <- resolved{tm, source, err}
+	}()
+	select {
+	case r := <-done:
+		return r.tm, r.source, r.err
+	case <-ctx.Done():
+		return nil, "", fmt.Errorf("resolve trust material: %w", ctx.Err())
+	}
+}
+
 // publicKeyMaterial builds trust from a bare cosign public key. There is no
 // certificate chain and no trusted root involved, which is why combining
 // --verify-cosign-key with a trust-root flag is rejected outright.
@@ -158,7 +208,7 @@ func publicKeyMaterial(path string) (root.TrustedMaterial, error) {
 }
 
 // observerOptions decides where a signature's *time* comes from, which cannot
-// be left implicit: NewSignedEntityVerifier refuses to construct without at
+// be left implicit: NewVerifier refuses to construct without at
 // least one source.
 //
 // Rekor v2 is the case that shapes this. sigstore-go takes an integrated
@@ -220,43 +270,51 @@ func observerOptions(tm root.TrustedMaterial) ([]verify.VerifierOption, string, 
 // bundles are the sigstore bundles FetchReferrers already wrote to disk. Every
 // one of them has been digest-verified against its descriptor and checked to
 // name resolvedDigest as its subject before it gets here.
-func Verify(cfg *Config, resolvedDigest string, result *Result) (*Verification, error) {
-	v := cfg.Verify
-	rec := &Verification{
-		Mode:       "keyless",
-		Identity:   v.CosignIdentity,
-		OIDCIssuer: v.CosignOIDCIssuer,
-		KeyPath:    v.CosignKeyPath,
-		Bundles:    []string{},
+func Verify(ctx context.Context, cfg *Config, trust *Trust, resolvedDigest string, result *Result) (*Verification, error) {
+	rec := cfg.Verify.Record()
+	err := verifyBundles(ctx, cfg, trust, resolvedDigest, result, rec)
+	if err != nil {
+		rec.Error = err.Error()
 	}
-	if v.CosignKeyPath != "" {
-		rec.Mode = "key"
-	}
+	return rec, err
+}
 
+func verifyBundles(ctx context.Context, cfg *Config, trust *Trust, resolvedDigest string, result *Result, rec *Verification) error {
+	rec.TrustSource = trust.source
 	subject, err := digest.Parse(resolvedDigest)
 	if err != nil {
-		return rec, fmt.Errorf("parse resolved digest %q: %w", resolvedDigest, err)
+		return fmt.Errorf("parse resolved digest %q: %w", resolvedDigest, err)
 	}
-
-	sv, err := newSignatureVerifier(v, subject)
+	sv, err := newSignatureVerifier(trust, subject)
 	if err != nil {
-		return rec, err
+		return err
 	}
-	rec.TrustSource = sv.trustSource
 	timestampSource := sv.timestampSource
 
 	paths := bundlePaths(cfg, result)
 	if len(paths) == 0 {
-		return rec, fmt.Errorf("%w: no %s referrer attached to %s: nothing to verify "+
-			"(cosign's default tag scheme is not consulted — sign with --registry-referrers-mode oci-1-1)",
+		return fmt.Errorf("%w: no %s referrer attached to %s: nothing to verify "+
+			"(cosign's default tag scheme is not consulted — sign with COSIGN_EXPERIMENTAL=1 and --registry-referrers-mode oci-1-1)",
 			ErrVerification, CosignBundleArtifactType, resolvedDigest)
 	}
 
 	var lastErr error
+	maxBundle := cfg.Limits.withDefaults().MaxManifestBytes
 	for _, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Nothing about a bundle is verified until it has been parsed, and that
+		// takes about 50 times its size in memory. Skipped rather than fatal: a
+		// large SBOM attestation may well sit beside the signature.
+		if fi, err := os.Stat(path); err == nil && fi.Size() > maxBundle {
+			lastErr = limitErrorf("bundle %s is %d bytes, over the limit of %d (--max-manifest-bytes)",
+				filepath.Base(path), fi.Size(), maxBundle)
+			continue
+		}
 		raw, err := os.ReadFile(path)
 		if err != nil {
-			return rec, fmt.Errorf("read signature bundle %s: %w", path, err)
+			return fmt.Errorf("read signature bundle %s: %w", path, err)
 		}
 		var b bundle.Bundle
 		if err := b.UnmarshalJSON(raw); err != nil {
@@ -280,8 +338,8 @@ func Verify(cfg *Config, resolvedDigest string, result *Result) (*Verification, 
 		// digest and the identity, so anything that satisfies it is a
 		// signature by someone trusted over this exact image.
 		rec.Verified = true
-		log.Printf("verified %s against %s (%s trust, %s timestamp)", resolvedDigest, filepath.Base(path), sv.trustSource, rec.TimestampSource)
-		return rec, nil
+		log.Printf("verified %s against %s (%s trust, %s timestamp)", resolvedDigest, filepath.Base(path), sv.source, rec.TimestampSource)
+		return nil
 	}
 
 	if rec.TimestampSource == "" {
@@ -290,42 +348,51 @@ func Verify(cfg *Config, resolvedDigest string, result *Result) (*Verification, 
 	if lastErr == nil {
 		lastErr = errors.New("no signature satisfied the policy")
 	}
-	rec.Error = lastErr.Error()
-	return rec, fmt.Errorf("%w: %w", ErrVerification, lastErr)
+	return fmt.Errorf("%w: %w", ErrVerification, lastErr)
 }
 
-// signatureVerifier is trust resolution, observer choice and policy resolved
-// once, so that applying them to a bundle is separable from reading one off
-// disk. The split is what lets the policy be tested against a signed entity
-// directly, without a JSON round-trip standing in the way.
-type signatureVerifier struct {
+// Trust is everything about a verification that can be settled before the
+// artifact is known: the trust material, where the time comes from, and the
+// identity or key policy.
+type Trust struct {
 	verifier        *verify.Verifier
-	policy          verify.PolicyBuilder
-	trustSource     string
+	policyOpts      []verify.PolicyOption
+	source          string
 	timestampSource string
 }
 
-func newSignatureVerifier(v VerifyConfig, subject digest.Digest) (*signatureVerifier, error) {
-	tm, source, err := trustedMaterial(v)
-	if err != nil {
-		return nil, err
-	}
-
-	verifierOpts, timestampSource, err := observerOptions(tm)
-	if err != nil {
-		return nil, err
-	}
-
-	verifier, err := verify.NewSignedEntityVerifier(tm, verifierOpts...)
-	if err != nil {
-		return nil, fmt.Errorf("build verifier: %w", err)
-	}
-
+// ResolveTrust loads trust material and builds the policy, so that a missing
+// key, a malformed trusted root or an unreachable TUF mirror is reported
+// before anything is downloaded.
+func ResolveTrust(ctx context.Context, v VerifyConfig) (*Trust, error) {
 	policyOpts, err := policyOptions(v)
 	if err != nil {
 		return nil, err
 	}
+	tm, source, err := trustedMaterialWithin(ctx, v)
+	if err != nil {
+		return nil, err
+	}
+	verifierOpts, timestampSource, err := observerOptions(tm)
+	if err != nil {
+		return nil, err
+	}
+	verifier, err := verify.NewVerifier(tm, verifierOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("build verifier: %w", err)
+	}
+	return &Trust{verifier: verifier, policyOpts: policyOpts, source: source, timestampSource: timestampSource}, nil
+}
 
+// signatureVerifier is a Trust bound to one digest. Applying it to a bundle is
+// separate from reading one off disk, which is what lets the policy be tested
+// against a signed entity directly, without a JSON round-trip in the way.
+type signatureVerifier struct {
+	*Trust
+	policy verify.PolicyBuilder
+}
+
+func newSignatureVerifier(trust *Trust, subject digest.Digest) (*signatureVerifier, error) {
 	// Bound to the digest Pull resolved, never the tag, so a tag repointed
 	// between resolve and verify cannot pass.
 	digestBytes, err := hexDigestBytes(subject)
@@ -334,15 +401,24 @@ func newSignatureVerifier(v VerifyConfig, subject digest.Digest) (*signatureVeri
 	}
 
 	return &signatureVerifier{
-		verifier:        verifier,
-		policy:          verify.NewPolicy(verify.WithArtifactDigest(subject.Algorithm().String(), digestBytes), policyOpts...),
-		trustSource:     source,
-		timestampSource: timestampSource,
+		Trust:  trust,
+		policy: verify.NewPolicy(verify.WithArtifactDigest(subject.Algorithm().String(), digestBytes), trust.policyOpts...),
 	}, nil
 }
 
 func (s *signatureVerifier) verifyEntity(se verify.SignedEntity) (*verify.VerificationResult, error) {
-	return s.verifier.Verify(se, s.policy)
+	res, err := s.verifier.Verify(se, s.policy)
+	if err != nil {
+		return nil, err
+	}
+	// Attestations are the same type of bundle, by the same identity, over the
+	// same digest. They say something about an image, which may well be that it
+	// failed a scan; only this predicate says "I signed it". cosign verify
+	// draws the same line. Without a statement it is a plain signature.
+	if res.Statement != nil && res.Statement.PredicateType != cosignSignPredicateType {
+		return nil, fmt.Errorf("it is an attestation of type %q, not a signature", res.Statement.PredicateType)
+	}
+	return res, nil
 }
 
 // observedTimestamp names where the verified time actually came from. An empty
@@ -391,9 +467,8 @@ func policyOptions(v VerifyConfig) ([]verify.PolicyOption, error) {
 	if v.CosignKeyPath != "" {
 		return []verify.PolicyOption{verify.WithKey()}, nil
 	}
-	// Both are regexes: an exact identity is just an anchored one, and
-	// requiring the caller to say so keeps a bare substring from matching more
-	// than they meant.
+	// The issuer is matched exactly. The identity is a regex and is not anchored
+	// for the caller: "myorg" matches anywhere, so the README anchors its own.
 	id, err := verify.NewShortCertificateIdentity(v.CosignOIDCIssuer, "", "", v.CosignIdentity)
 	if err != nil {
 		return nil, fmt.Errorf("build certificate identity: %w", err)

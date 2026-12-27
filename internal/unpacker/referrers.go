@@ -16,11 +16,15 @@ import (
 	"oras.land/oras-go/v2/errdef"
 )
 
-// Result is written to <output-dir>/result.json when referrers are requested.
+// Result is written to <output-dir>/result.json by every run.
 type Result struct {
 	Image     string     `json:"image"`
 	Digest    string     `json:"digest"`
 	Referrers []Referrer `json:"referrers"`
+	// Omitted says what the artifact held that is not in image/: links and
+	// devices, and layers that --mediatype left out. A successful run can still
+	// be an incomplete copy, and the log is not where a consumer looks.
+	Omitted []string `json:"omitted,omitempty"`
 	// Verification is nil when no verify flag was passed. That has to stay
 	// distinguishable from a failed verification: absent means nobody asked.
 	Verification *Verification `json:"verification,omitempty"`
@@ -34,7 +38,7 @@ type Result struct {
 // ResultError names which stage failed, so a consumer can tell a registry
 // problem from a refused signature without parsing the message.
 type ResultError struct {
-	Stage   string `json:"stage"` // "pull", "unpack" or "verify"
+	Stage   string `json:"stage"` // "config", "pull", "referrers", "verify", "unpack", "result" or "incomplete"
 	Message string `json:"message"`
 }
 
@@ -51,8 +55,8 @@ type Referrer struct {
 }
 
 // FetchReferrers queries the OCI 1.1 referrers API for subjectDigest and
-// downloads every attached artifact to <output-dir>/referrers/<type>/<digest>/,
-// then writes <output-dir>/result.json.
+// downloads every attached artifact to <output-dir>/referrers/<type>/<digest>/.
+// On failure the result still lists what was written before it.
 //
 // Registries that predate OCI 1.1 are a no-op, not a failure: oras falls back
 // to the referrers tag schema, and when that is absent too the answer is simply
@@ -70,44 +74,57 @@ func FetchReferrers(ctx context.Context, cfg *Config, subjectDigest string) (*Re
 		return nil, err
 	}
 
-	var descs []ocispec.Descriptor
-	err = repo.Referrers(ctx, ocispec.Descriptor{Digest: subject}, "", func(refs []ocispec.Descriptor) error {
-		descs = append(descs, refs...)
-		return nil
-	})
-	switch {
-	case errors.Is(err, errdef.ErrUnsupported):
-		log.Printf("registry does not support the referrers API — no referrers fetched for %s", subjectDigest)
-		return result, WriteResult(cfg, result)
-	case err != nil:
-		return nil, fmt.Errorf("query referrers for %s: %w", subjectDigest, err)
-	case len(descs) == 0:
-		log.Printf("no referrers found for %s (the registry may not implement the referrers API)", subjectDigest)
-		return result, WriteResult(cfg, result)
-	}
-
-	if max := cfg.maxReferrers(); len(descs) > max {
-		return nil, limitErrorf("registry listed %d referrers for %s, over the limit of %d (--max-referrers)",
-			len(descs), subjectDigest, max)
-	}
+	// One page per allowed referrer is already generous. This catches a registry
+	// that pages forever without adding anything new to count.
+	repo.ReferrerListMaxPages = cfg.maxReferrers()
 
 	// Shared with the pull phase in spirit but not in state: referrers are a
 	// separate download, so they get their own budget rather than eating the
 	// artifact's.
 	budget := newDownloadBudget(cfg.Limits)
 
+	var descs []ocispec.Descriptor
+	seen := map[digest.Digest]bool{} // pages may overlap; one directory per digest
+	err = repo.Referrers(ctx, ocispec.Descriptor{Digest: subject}, "", func(refs []ocispec.Descriptor) error {
+		for _, d := range refs {
+			if !seen[d.Digest] {
+				seen[d.Digest] = true
+				if err := budget.retain(d.MediaType, d.ArtifactType); err != nil {
+					return err
+				}
+				// Nothing else is taken from the listing. No digest covers it,
+				// so annotations come from the referrer's own manifest.
+				descs = append(descs, ocispec.Descriptor{
+					MediaType: d.MediaType, ArtifactType: d.ArtifactType, Digest: d.Digest, Size: d.Size})
+			}
+		}
+		// Checked per page: a registry that never stops paging would
+		// otherwise never reach the check.
+		if max := cfg.maxReferrers(); len(descs) > max {
+			return limitErrorf("registry listed %d referrers for %s, over the limit of %d (--max-referrers)",
+				len(descs), subjectDigest, max)
+		}
+		return nil
+	})
+	switch {
+	case errors.Is(err, errdef.ErrUnsupported):
+		log.Printf("registry does not support the referrers API — no referrers fetched for %s", subjectDigest)
+		return result, nil
+	case errors.Is(err, errdef.ErrTooManyPages):
+		return nil, limitErrorf("referrers listing for %s never ended: %v (--max-referrers)", subjectDigest, err)
+	case err != nil:
+		return nil, fmt.Errorf("query referrers for %s: %w", subjectDigest, err)
+	case len(descs) == 0:
+		log.Printf("no referrers found for %s (the registry may not implement the referrers API)", subjectDigest)
+		return result, nil
+	}
+
 	baseDir := filepath.Join(cfg.OutputDir, "referrers")
 	for _, desc := range descs {
 		ref, err := downloadReferrer(ctx, repo, desc, baseDir, subject, budget)
 		if err != nil {
-			// Referrers are fetched after Unpack has already published
-			// image/, so returning here without a result.json would leave a
-			// complete-looking tree next to the *previous* run's result.
-			// Record what did land, then fail.
-			if writeErr := WriteResult(cfg, result); writeErr != nil {
-				return nil, fmt.Errorf("%w (and writing result.json failed: %v)", err, writeErr)
-			}
-			return nil, err
+			// What did land goes back with the error, for the record.
+			return result, err
 		}
 		if ref.Digest == "" {
 			continue // skipped: see downloadReferrer
@@ -116,7 +133,7 @@ func FetchReferrers(ctx context.Context, cfg *Config, subjectDigest string) (*Re
 		result.Referrers = append(result.Referrers, ref)
 	}
 
-	return result, WriteResult(cfg, result)
+	return result, nil
 }
 
 // downloadReferrer writes one referrer's manifest and its layer blobs under
@@ -124,7 +141,12 @@ func FetchReferrers(ctx context.Context, cfg *Config, subjectDigest string) (*Re
 // A zero Referrer with a nil error means the referrer was skipped, not that
 // nothing went wrong.
 func downloadReferrer(ctx context.Context, repo content.Fetcher, desc ocispec.Descriptor, baseDir string, subject digest.Digest, budget *downloadBudget) (Referrer, error) {
-	if err := budget.charge(desc); err != nil {
+	// Digests name directories and files below, and Encoded() panics on a
+	// malformed one: see parseLayers.
+	if err := desc.Digest.Validate(); err != nil {
+		return Referrer{}, fmt.Errorf("referrer has an invalid digest %q: %w", desc.Digest, err)
+	}
+	if err := budget.chargeMetadata(desc); err != nil {
 		return Referrer{}, fmt.Errorf("referrer %s: %w", desc.Digest, err)
 	}
 
@@ -135,10 +157,10 @@ func downloadReferrer(ctx context.Context, repo content.Fetcher, desc ocispec.De
 	}
 
 	var m struct {
-		ArtifactType string               `json:"artifactType"`
-		Config       ocispec.Descriptor   `json:"config"`
-		Layers       []ocispec.Descriptor `json:"layers"`
-		Subject      *ocispec.Descriptor  `json:"subject"`
+		ArtifactType string              `json:"artifactType"`
+		Config       ocispec.Descriptor  `json:"config"`
+		Subject      *ocispec.Descriptor `json:"subject"`
+		Annotations  map[string]string   `json:"annotations"`
 	}
 	parseErr := json.Unmarshal(manifestBytes, &m)
 
@@ -170,6 +192,15 @@ func downloadReferrer(ctx context.Context, repo content.Fetcher, desc ocispec.De
 	// empty-config type and vary the layout by registry.
 	artifactType := firstNonEmpty(m.ArtifactType, desc.ArtifactType, m.Config.MediaType, desc.MediaType)
 
+	if err := budget.retain(artifactType); err != nil {
+		return Referrer{}, err
+	}
+	for k, v := range m.Annotations {
+		if err := budget.retain(k, v); err != nil {
+			return Referrer{}, err
+		}
+	}
+
 	relPath := filepath.Join("referrers", typeDirName(artifactType), desc.Digest.Encoded())
 	dir := filepath.Join(baseDir, typeDirName(artifactType), desc.Digest.Encoded())
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -186,7 +217,7 @@ func downloadReferrer(ctx context.Context, repo content.Fetcher, desc ocispec.De
 		Size:         desc.Size,
 		Path:         relPath,
 		Files:        []string{"manifest.json"},
-		Annotations:  desc.Annotations,
+		Annotations:  m.Annotations,
 	}
 
 	if parseErr != nil {
@@ -196,28 +227,35 @@ func downloadReferrer(ctx context.Context, repo content.Fetcher, desc ocispec.De
 		return ref, nil
 	}
 
-	for i, layer := range m.Layers {
-		name := safeFileName(layer.Annotations[ocispec.AnnotationTitle], layer.Digest.Encoded())
-		if name == "" {
-			name = fmt.Sprintf("layer-%d", i)
-		}
-		if err := fetchBlobToFile(ctx, repo, layer, filepath.Join(dir, name), budget); err != nil {
-			return Referrer{}, fmt.Errorf("referrer %s: %w", desc.Digest, err)
-		}
-		ref.Files = append(ref.Files, name)
+	layers, err := parseLayers(manifestBytes, "manifest.json")
+	if err != nil {
+		return Referrer{}, fmt.Errorf("referrer %s: %w", desc.Digest, err)
 	}
+	names, err := fetchLayers(ctx, repo, layers, dir, budget)
+	if err != nil {
+		return Referrer{}, fmt.Errorf("referrer %s: %w", desc.Digest, err)
+	}
+	ref.Files = append(ref.Files, names...)
 	return ref, nil
 }
 
-// WriteResult writes result.json to the output dir. It is written on every
-// run, not only with --with-referrers, so the resolved digest is always
-// recorded for whatever consumes the output.
+// WriteResult writes result.json to the output dir, creating it if needed. It
+// is written on every run, not only with --with-referrers, so the resolved
+// digest is always recorded for whatever consumes the output. The file is
+// replaced by rename, so a reader never sees half of one.
 func WriteResult(cfg *Config, result *Result) error {
 	data, err := json.MarshalIndent(result, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode result.json: %w", err)
 	}
-	return os.WriteFile(filepath.Join(cfg.OutputDir, "result.json"), append(data, '\n'), 0644)
+	if err := os.MkdirAll(cfg.OutputDir, 0755); err != nil {
+		return fmt.Errorf("create output dir: %w", err)
+	}
+	path := filepath.Join(cfg.OutputDir, "result.json")
+	if err := os.WriteFile(path+".tmp", append(data, '\n'), 0644); err != nil {
+		return err
+	}
+	return os.Rename(path+".tmp", path)
 }
 
 // typeDirName turns an artifact type into one directory name. The value comes

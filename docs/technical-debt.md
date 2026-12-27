@@ -2,7 +2,8 @@
 
 **Surveyed:** 2026-08-17 (D1–D12) · re-surveyed 2026-09-03 (D13–D19)
 **Commit:** `1dfa1d6` (v0.9.0) · ~4,400 lines Go including tests, plus a 427-line integration script
-**Status:** D1–D12: ten done, D7 open by design, D11 needs a decision. D13–D19 are open.
+**Status:** open: D7 and D18 by design, D16 (signing not yet exercised), D17 (needs a decision). See
+`hardening-2026-12.md` for the December 2026 pass.
 
 The second survey folds in what the 2026-08-31 supply-chain review left unfixed after v0.8.0
 and v0.9.0 shipped, plus two items from that work that neither review covers.
@@ -313,7 +314,7 @@ goes red rather than skipping.
 
 ## Tier 2 — correctness and robustness
 
-### D14 · ⛔ open · `runUmoci` is outside the limit system
+### D14 · ✅ done (hardening-2026-12, F6) · `runUmoci` is outside the limit system
 
 **What.** `--max-total-bytes`, `--max-file-bytes` and `--max-entries` bound the tar and copy
 paths, and since v0.8.0 the download phase too. `runUmoci` shells out to the `umoci` binary with
@@ -358,7 +359,7 @@ Add a test that a layout whose declared layer sizes exceed --max-total-bytes is 
 umoci is invoked, and confirm it fails without the guard.
 ```
 
-### D15 · ⛔ open · No timeout and no signal handling
+### D15 · ✅ done (hardening-2026-12, F2) · No timeout and no signal handling
 
 **What.** `main.go` builds `context.Background()` and passes it to every network call. A
 registry that accepts a connection and then stalls hangs the process indefinitely. In a
@@ -391,7 +392,7 @@ Add a test using an httptest server that accepts and never responds, asserting t
 within a short --timeout rather than hanging, and one asserting no staging directory survives.
 ```
 
-### D16 · ⛔ open · Releases are unsigned, and the workflow's actions are not pinned
+### D16 · ◐ implemented, signing not yet exercised (hardening-2026-12, F7) · Releases are unsigned, and the workflow's actions are not pinned
 
 **What.** `.goreleaser.yaml` produces `checksums.txt` and nothing else: no signature, no SBOM,
 no provenance. A tool whose headline v0.9.0 feature is *verifying other people's signatures*
@@ -567,17 +568,18 @@ Four small leftovers in unpacker, from the 2026-08-31 review's P3. Do them as se
 
 - **D7** — the routing redesign. Open by design; partly mitigated by D6. Do it only with the
   integration suite green in CI, which is D13.
-- **D11** — the module path (`Sifungurux` vs `Sifungurux`). Still blocked on your decision, not
-  on work. It is the reason `go install ...@latest` cannot resolve.
+- ~~**D11** — the module path.~~ Done (`ebbf269`), see its entry above.
 
 **Open from the second survey**
 
 - ~~**D13** — integration suite in CI.~~ Done: the media-type half runs on every PR, with
   `SUITES=mediatype` making its prerequisites mandatory rather than a reason to skip. The
   container half remains out, deliberately.
-- **D14** — `runUmoci` outside the limit system.
-- **D15** — no timeout, no signal handling.
-- **D16** — unsigned releases, unpinned actions.
+- ~~**D14** — `runUmoci` outside the limit system.~~ Done, by measuring rather than option (a); see
+  `hardening-2026-12.md` F6.
+- ~~**D15** — no timeout, no signal handling.~~ Done, see `hardening-2026-12.md` F2.
+- **D16** — actions are pinned and signing is written, but it has not run yet: rehearse it with the
+  release workflow's `workflow_dispatch`. No SBOM.
 - **D17** — notation. Needs a decision on whether anything in the estate signs with it.
 - **D18** — subjectless referrer; needs registry evidence before tightening.
 - ~~**D19** — five small leftovers.~~ Done, except that `--platform all` was deliberately not
@@ -586,10 +588,8 @@ Four small leftovers in unpacker, from the 2026-08-31 review's P3. Do them as se
 
 ## Suggested order
 
-1. **D15** — timeout and signals. Cheap, and the failure it prevents is a wedged scheduled job.
 2. **D16** — sign the releases. Mostly workflow work, no code risk, and the credibility argument
    writes itself now that v0.9.0 verifies signatures.
-3. **D14** — bound the umoci path, with honest wording about what the bound covers.
 4. **D18** — gather registry evidence, then either tighten or close it.
-7. **D11**, **D17** — both need a decision from you more than they need work.
+5. **D17** — needs a decision from you more than it needs work.
 6. **D7** — last, and only with CI green.

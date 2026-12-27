@@ -111,7 +111,11 @@ func TestFetchReferrers_DownloadsAttachedArtifacts(t *testing.T) {
 		t.Errorf("referrer manifest not written: %v", err)
 	}
 
-	// result.json must describe what was written
+	// result.json must describe what was written. The caller writes it, once the
+	// run is over, so an interrupted run cannot leave a success-shaped one.
+	if err := WriteResult(cfg, result); err != nil {
+		t.Fatal(err)
+	}
 	data, err := os.ReadFile(filepath.Join(cfg.OutputDir, "result.json"))
 	if err != nil {
 		t.Fatalf("read result.json: %v", err)
@@ -181,6 +185,9 @@ func TestFetchReferrers_NoReferrersSupport(t *testing.T) {
 
 	// result.json is still written, so a consumer can tell "asked, found none"
 	// apart from "never asked"
+	if err := WriteResult(cfg, result); err != nil {
+		t.Fatal(err)
+	}
 	data, err := os.ReadFile(filepath.Join(cfg.OutputDir, "result.json"))
 	if err != nil {
 		t.Fatalf("result.json not written: %v", err)
