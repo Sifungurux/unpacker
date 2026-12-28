@@ -554,6 +554,21 @@ contract_suite() {
   out="$w/o5c"; run "$out" -p --verify-cosign-key "$w/good.pub" "$reg/c/one:v1"
   check "5: unsigned exits 4" [ "$code" -eq 4 ]
   check "5: unsigned publishes no image/" absent "$out/image"
+  # What cosign signs for a multi-platform tag is the index, not the images.
+  digest=$(oras manifest fetch --plain-http --descriptor "$reg/c/idx:multi" | jq -r .digest)
+  (cd "$w"
+   export COSIGN_PASSWORD="" COSIGN_EXPERIMENTAL=1
+   cosign sign --yes --key good.key --use-signing-config=false --tlog-upload=false \
+     --registry-referrers-mode oci-1-1 --allow-http-registry "$reg/c/idx@$digest") > "$w/cosign.log" 2>&1 \
+    || { cat "$w/cosign.log" >&2; fail "cosign could not sign the index"; }
+  out="$w/o5d"; run "$out" -p --platform linux/arm64 --verify-cosign-key "$w/good.pub" "$reg/c/idx:multi"
+  check "5: image from a signed index exits 0" [ "$code" -eq 0 ]
+  check "5: the signed digest is the index" [ "$(json "$out" .verification.subject)" = "$digest" ]
+  check "5: the image is the platform asked for" content "$out/image/arch.txt" arm64
+  out="$w/o5e"; run "$out" -p --platform linux/arm64 --verify-cosign-key "$w/other.pub" "$reg/c/idx:multi"
+  check "5: signed index, wrong key exits 4" [ "$code" -eq 4 ]
+  out="$w/o5f"; run "$out" -p --verify-cosign-key "$w/good.pub" "$reg/c/idx:arm64"
+  check "5: the same image outside its index exits 4" [ "$code" -eq 4 ]
 
   echo "==> 6. Referrers"
   out="$w/o6a"; run "$out" -p --with-referrers "$reg/c/sbom:v1"

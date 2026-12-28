@@ -110,8 +110,8 @@ func TestPull_CraneFallback_ConvertsDockerManifestToOCI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("crane.Digest: %v", err)
 	}
-	if resolved != served {
-		t.Errorf("Pull returned digest %q, want the digest the registry serves %q", resolved, served)
+	if resolved.Digest != served {
+		t.Errorf("Pull returned digest %q, want the digest the registry serves %q", resolved.Digest, served)
 	}
 
 	// index.json's manifest descriptor must declare the OCI manifest media type.
@@ -134,7 +134,7 @@ func TestPull_CraneFallback_ConvertsDockerManifestToOCI(t *testing.T) {
 	if got := index.Manifests[0].MediaType; got != string(types.OCIManifestSchema1) {
 		t.Errorf("index.json manifest mediaType = %q, want %q", got, types.OCIManifestSchema1)
 	}
-	if resolved == index.Manifests[0].Digest {
+	if resolved.Digest == index.Manifests[0].Digest {
 		t.Errorf("Pull returned the normalised on-disk digest %q; the registry serves a different one", resolved)
 	}
 

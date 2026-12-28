@@ -157,18 +157,18 @@ func rootCmd() *cobra.Command {
 			}
 			result.Error = nil
 
-			resolved, err := unpacker.Pull(ctx, cfg)
+			pulled, err := unpacker.Pull(ctx, cfg)
 			if err != nil {
 				return fail("pull", err)
 			}
-			result.Digest = resolved
+			result.Digest, result.IndexDigest = pulled.Digest, pulled.IndexDigest
 
 			// Signatures are attached as referrers, so a verify run has to
 			// fetch them whether or not --with-referrers was asked for. That
 			// makes verification imply it: the bundle a run was accepted on is
 			// worth keeping next to the artifact it vouches for.
 			if withReferrers || verifyCfg.Requested() {
-				fetched, refErr := unpacker.FetchReferrers(ctx, cfg, resolved)
+				fetched, refErr := unpacker.FetchReferrers(ctx, cfg, pulled.Subjects()...)
 				if fetched != nil {
 					result.Referrers = fetched.Referrers // on failure, what did land
 					result.SkippedReferrers = fetched.SkippedReferrers
@@ -182,7 +182,7 @@ func rootCmd() *cobra.Command {
 			// publishes image/ by renaming a staging directory, so a refused
 			// signature must be refused before that happens.
 			if verifyCfg.Requested() {
-				record, verifyErr := unpacker.Verify(ctx, cfg, trust, resolved, result)
+				record, verifyErr := unpacker.Verify(ctx, cfg, trust, result, pulled.Subjects()...)
 				result.Verification = record
 				if verifyErr != nil {
 					return fail("verify", verifyErr)

@@ -373,7 +373,8 @@ func TestFetchReferrers_RecordsSkippedReferrer(t *testing.T) {
 	if len(result.Referrers) != 0 {
 		t.Errorf("referrers = %+v, want none", result.Referrers)
 	}
-	want := []SkippedReferrer{{ArtifactType: "application/spdx+json", Digest: desc.Digest.String(), Reason: "no subject"}}
+	want := []SkippedReferrer{{ArtifactType: "application/spdx+json", Digest: desc.Digest.String(),
+		Subject: subject.String(), Reason: "no subject"}}
 	if !slices.Equal(result.SkippedReferrers, want) {
 		t.Errorf("skippedReferrers = %+v, want %+v", result.SkippedReferrers, want)
 	}

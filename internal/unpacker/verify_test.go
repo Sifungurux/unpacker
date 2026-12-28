@@ -136,7 +136,7 @@ func resolveAndVerify(cfg *Config, resolvedDigest string, result *Result) (*Veri
 	if err != nil {
 		return cfg.Verify.Record(), err
 	}
-	return Verify(context.Background(), cfg, trust, resolvedDigest, result)
+	return Verify(context.Background(), cfg, trust, result, resolvedDigest)
 }
 
 // The Rekor v1 path, where the log's inclusion promise supplies an integrated
@@ -549,6 +549,7 @@ func TestVerify_RealCosignV3Bundle(t *testing.T) {
 	}
 	result := &Result{Referrers: []Referrer{{
 		ArtifactType: CosignBundleArtifactType,
+		Subject:      realCosignSubject,
 		Path:         refPath,
 		Files:        []string{"manifest.json", "bundle.json"},
 	}}}
@@ -564,6 +565,7 @@ func TestVerify_RealCosignV3Bundle(t *testing.T) {
 	// And the binding has to be to *this* image, not merely to a well-formed
 	// bundle: the same signature must be refused under another digest.
 	other := digest.FromString("a different image entirely").String()
+	result.Referrers[0].Subject = other // filed under it, or it would not be tried
 	if _, err := resolveAndVerify(cfg, other, result); err == nil {
 		t.Error("expected the signature to be refused against a different resolved digest")
 	}
