@@ -346,7 +346,7 @@ issuer, exit 0 with `verified: true`; wrong identity, or wrong issuer, exit 4 an
 | gosec G104 | unhandled errors | Clean-up on paths already returning an error |
 | staticcheck SA1019 | deprecated `NewSignedEntityVerifier` | Replaced by `NewVerifier` in F22 |
 
-## F26: old signatures are refused on a Rekor v1 cluster without a TSA · Low · NOT fixed, needs a decision
+## F26: old signatures are refused on a Rekor v1 cluster without a TSA · Low · closed 2026-12-28
 
 Fails closed, so it is not a hole, but verification does not work there. With no timestamp authority
 `observerOptions` checks the certificate against the current time, and Fulcio certificates live for
@@ -356,12 +356,14 @@ ten minutes. Rekor v1 does attest a time, and sigstore-go discards it unless ask
 verification failed". With the authorities present: exit 0. The unit tests only ever verify a
 signature seconds after making it.
 
-**Recommendation.** Try `WithIntegratedTimestamps(1)` first, as cosign does, and keep the current-time
-check as the second attempt so Rekor v2 behaves as it does now. About 15 lines. Not done here because
-it makes the gate accept signatures it refuses today, and that is the owner's call. The public
-instance is unaffected.
+**Fix.** `verifyEntity` tries the log's signed time first and the current time second, so everything
+accepted before still is. Rekor v2 is unchanged: it signs no time, so without a TSA its signatures
+still stop verifying when the certificate expires. The proof above now gives exit 0 with
+`timestampSource: Tlog`, and exit 4 for a wrong identity.
+Test: `TestVerify_OldSignatureWithoutTSA`, on a fake clock. The existing Rekor v2 test turned out to
+use a v1 log entry; it now uses a real v2 one.
 
-## F13 (ledger D7): routing from the manifest or from disk · recommendation only
+## F13 (ledger D7): routing from the manifest or from disk · decided: b, later
 
 | Option | Cost |
 |---|---|
@@ -371,7 +373,7 @@ instance is unaffected.
 
 **Pick: b, as its own change.** `Pull` already knows the answer and throws it away. Not urgent now that F24 is closed.
 
-## F14 (ledger D17): notation · recommendation only
+## F14 (ledger D17): notation · closed as not needed
 
 | Option | Cost |
 |---|---|
@@ -382,7 +384,7 @@ instance is unaffected.
 `stefanprodan` podinfo chart and image carry notation signatures, so Flux-ecosystem artifacts do use it.
 If you gate on those, b is justified. Today such an artifact is refused under a cosign flag, never passed.
 
-## F15 (ledger D18): referrers with no `subject` · recommendation only
+## F15 (ledger D18): referrers with no `subject` · decided: c
 
 | Option | Cost |
 |---|---|
@@ -390,7 +392,7 @@ If you gate on those, b is justified. Today such an artifact is refused under a 
 | b. Reject | One odd referrer fails every pull that asks for referrers |
 | c. Skip, and list it in `result.json` | A new field |
 
-**Pick: a until the registries have been probed, then b.** Verification is not affected: a skipped
+**Done 2026-12-28: c**, as `skippedReferrers`. Rejecting stays possible once the registries are probed. Verification is not affected: a skipped
 bundle is never verified. The probe of Harbor, ECR, Artifact Registry, Docker Hub and ghcr.io was not
 done; it needs accounts, and the driver makes it a separate task.
 
@@ -522,7 +524,7 @@ F35 to F38 share one commit, because the new `measure.go` is the fix for all of 
 - Fixed: the README said setuid and world-writable bits are stripped from everything. For container
   images they are not, and it now says so.
 - Fixed: device nodes, which umoci replaces by empty files, are listed in `omitted`.
-- Open: a referrer skipped for having no subject is only logged (part of F15).
+- Fixed: a referrer skipped for having no subject was only logged (part of F15).
 - Raised to Medium and closed as F40: links on a case-insensitive file system.
 
 # Scan 5
@@ -600,7 +602,7 @@ Test: `TestCLI_NamesThatClashAreRecordedAsOmitted`.
 - Open: removing a very large staging tree after `--timeout` is not itself under the timeout.
 - Fixed: the README said credentials are never offered to another host; both clients do send them to
   the token service the registry names, as the protocol intends.
-- Known: the Rekor v1 without TSA case (F26).
+- Fixed later: the Rekor v1 without TSA case (F26).
 
 On real images F46 is common: on a Mac, `python:3.13` and `node:22` each lose 10 files this way.
 

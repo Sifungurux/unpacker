@@ -21,6 +21,8 @@ type Result struct {
 	Image     string     `json:"image"`
 	Digest    string     `json:"digest"`
 	Referrers []Referrer `json:"referrers"`
+	// SkippedReferrers were listed by the registry but not downloaded.
+	SkippedReferrers []SkippedReferrer `json:"skippedReferrers,omitempty"`
 	// Omitted says what the artifact held that is not in image/: links and
 	// devices, and layers that --mediatype left out. A successful run can still
 	// be an incomplete copy, and the log is not where a consumer looks.
@@ -52,6 +54,14 @@ type Referrer struct {
 	Path         string            `json:"path"`  // relative to the output dir
 	Files        []string          `json:"files"` // written inside Path
 	Annotations  map[string]string `json:"annotations,omitempty"`
+}
+
+// SkippedReferrer is one the registry listed under the image, but which does
+// not itself say what it is attached to.
+type SkippedReferrer struct {
+	ArtifactType string `json:"artifactType"`
+	Digest       string `json:"digest"`
+	Reason       string `json:"reason"`
 }
 
 // FetchReferrers queries the OCI 1.1 referrers API for subjectDigest and
@@ -127,7 +137,9 @@ func FetchReferrers(ctx context.Context, cfg *Config, subjectDigest string) (*Re
 			return result, err
 		}
 		if ref.Digest == "" {
-			continue // skipped: see downloadReferrer
+			result.SkippedReferrers = append(result.SkippedReferrers, SkippedReferrer{
+				ArtifactType: ref.ArtifactType, Digest: desc.Digest.String(), Reason: "no subject"})
+			continue
 		}
 		log.Printf("referrer %s (%s) -> %s", desc.Digest, ref.ArtifactType, ref.Path)
 		result.Referrers = append(result.Referrers, ref)
@@ -138,8 +150,8 @@ func FetchReferrers(ctx context.Context, cfg *Config, subjectDigest string) (*Re
 
 // downloadReferrer writes one referrer's manifest and its layer blobs under
 // baseDir, returning what was written.
-// A zero Referrer with a nil error means the referrer was skipped, not that
-// nothing went wrong.
+// A Referrer with no digest and a nil error means it was skipped for having no
+// subject, not that nothing went wrong.
 func downloadReferrer(ctx context.Context, repo content.Fetcher, desc ocispec.Descriptor, baseDir string, subject digest.Digest, budget *downloadBudget) (Referrer, error) {
 	// Digests name directories and files below, and Encoded() panics on a
 	// malformed one: see parseLayers.
@@ -164,6 +176,12 @@ func downloadReferrer(ctx context.Context, repo content.Fetcher, desc ocispec.De
 	}
 	parseErr := json.Unmarshal(manifestBytes, &m)
 
+	// The manifest is the authoritative source for the artifact type. Some
+	// registries fill the referrers index entry from config.mediaType instead
+	// (the pre-artifactType convention), which would file an SBOM under the
+	// empty-config type and vary the layout by registry.
+	artifactType := firstNonEmpty(m.ArtifactType, desc.ArtifactType, m.Config.MediaType, desc.MediaType)
+
 	// Digest verification proves the registry served the bytes it advertised.
 	// It does not prove the artifact claims to be about *this* image. On the
 	// referrers-tag-schema fallback the listing is an ordinary tag whose
@@ -183,14 +201,8 @@ func downloadReferrer(ctx context.Context, repo content.Fetcher, desc ocispec.De
 		// ponytail: skip-and-warn for compatibility; make it a hard error
 		// once no real registry is seen doing this.
 		log.Printf("referrer %s declares no subject — skipped, as nothing ties it to %s", desc.Digest, subject)
-		return Referrer{}, nil
+		return Referrer{ArtifactType: artifactType}, budget.retain(artifactType)
 	}
-
-	// The manifest is the authoritative source for the artifact type. Some
-	// registries fill the referrers index entry from config.mediaType instead
-	// (the pre-artifactType convention), which would file an SBOM under the
-	// empty-config type and vary the layout by registry.
-	artifactType := firstNonEmpty(m.ArtifactType, desc.ArtifactType, m.Config.MediaType, desc.MediaType)
 
 	if err := budget.retain(artifactType); err != nil {
 		return Referrer{}, err

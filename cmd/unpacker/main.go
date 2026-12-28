@@ -171,6 +171,7 @@ func rootCmd() *cobra.Command {
 				fetched, refErr := unpacker.FetchReferrers(ctx, cfg, resolved)
 				if fetched != nil {
 					result.Referrers = fetched.Referrers // on failure, what did land
+					result.SkippedReferrers = fetched.SkippedReferrers
 				}
 				if refErr != nil {
 					return fail("referrers", refErr)
