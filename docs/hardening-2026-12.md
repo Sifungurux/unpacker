@@ -242,6 +242,11 @@ decodes by media type and refuses types it does not know. Implied parent directo
 attributes are charged too. `TestMeasureLayer_DecodesAsUmociWould` and
 `TestMeasureLayer_ChargesPathsAndAttributes` failed before.
 
+**Follow-up 2026-12-28.** The download on the crane path was still held to `--max-file-bytes` and
+`--max-total-bytes`, so an image with a layer over 512 MiB, or over 1 GiB to download, was refused.
+It is now held to `--max-image-bytes` alone. Up to twice that limit can be on disk at once.
+`TestPull_ImagesAreHeldToTheImageLimit` and `TestPull_CraneRejectsOversizedImageBeforeWriting`.
+
 ## F11: `image/` was not replaced atomically · Medium, not Low · closed
 
 **What.** Beyond the window the review describes, `RemoveAll` cannot empty a read-only directory, and

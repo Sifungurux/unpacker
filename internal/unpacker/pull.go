@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -155,14 +156,24 @@ type downloadBudget struct {
 	maxFile     int64
 	maxManifest int64
 	remaining   int64
-	entries     int   // files still allowed, counted by fetchLayers
-	retained    int64 // registry-supplied text kept in memory for the whole run
+	totalFlag   string // the flag remaining came from, for the error
+	entries     int    // files still allowed, counted by fetchLayers
+	retained    int64  // registry-supplied text kept in memory for the whole run
 }
 
 func newDownloadBudget(lim Limits) *downloadBudget {
 	lim = lim.withDefaults()
 	return &downloadBudget{maxFile: lim.MaxFileBytes, maxManifest: lim.MaxManifestBytes,
-		remaining: lim.MaxTotalBytes, entries: lim.MaxEntries}
+		remaining: lim.MaxTotalBytes, totalFlag: "--max-total-bytes", entries: lim.MaxEntries}
+}
+
+// newImageBudget is the same for a container image. Ordinary ones are larger
+// than an artifact may be, so --max-image-bytes is their only size limit here,
+// as it is when they are unpacked.
+func newImageBudget(lim Limits) *downloadBudget {
+	lim = lim.withDefaults()
+	return &downloadBudget{maxFile: math.MaxInt64, maxManifest: lim.MaxManifestBytes,
+		remaining: lim.MaxImageBytes, totalFlag: "--max-image-bytes"}
 }
 
 // charge reserves desc.Size against the budget before a byte is fetched.
@@ -179,8 +190,8 @@ func (b *downloadBudget) charge(desc ocispec.Descriptor) error {
 			desc.Digest, desc.Size, b.maxFile)
 	}
 	if desc.Size > b.remaining {
-		return limitErrorf("blob %s declares %d bytes, past the %d byte total limit for this pull (--max-total-bytes)",
-			desc.Digest, desc.Size, b.remaining)
+		return limitErrorf("blob %s declares %d bytes, past the %d byte total limit for this pull (%s)",
+			desc.Digest, desc.Size, b.remaining, b.totalFlag)
 	}
 	b.remaining -= desc.Size
 	return nil
@@ -560,7 +571,7 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 	if n := len(manifest.Layers); n > maxLayers {
 		return "", tooManyLayers(n)
 	}
-	budget := newDownloadBudget(cfg.Limits)
+	budget := newImageBudget(cfg.Limits)
 	if err := budget.chargeMetadata(ocispec.Descriptor{
 		Digest: digest.Digest(manifest.Config.Digest.String()),
 		Size:   manifest.Config.Size,
