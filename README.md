@@ -93,12 +93,15 @@ unpacker --public --with-referrers --output-dir ./output ghcr.io/myorg/app:v1
     {
       "artifactType": "application/spdx+json",
       "digest": "sha256:09a8…",
+      "subject": "sha256:b7df…",
       "path": "referrers/application-spdx-json/09a8…",
       "files": ["manifest.json", "sbom.spdx.json"]
     }
   ]
 }
 ```
+
+For a multi-platform image, `digest` is the image that was picked and `indexDigest` the index it was picked from. Artifacts attached to either are downloaded, and `subject` says which one each belongs to. `--max-referrers` covers both together.
 
 Registries that predate OCI 1.1 are **a no-op, not a failure**: unpacker logs that nothing was found and still writes `result.json` with an empty list, so a consumer can tell "asked and found none" apart from "never asked". A referrer whose manifest has no `subject` is not downloaded, because nothing ties it to the image; `result.json` lists it under `skippedReferrers` with its type, digest and reason. A referrer that *is* advertised but cannot be fetched or fails digest verification **is** fatal, and no `image/` is published. Artifact types and title annotations come from the registry, so both are reduced to a single safe path element before anything is written.
 
@@ -373,6 +376,14 @@ Signatures are discovered **through the OCI 1.1 referrers API only** — what
 unless `COSIGN_EXPERIMENTAL=1` is set. Only signatures count: an SBOM or provenance
 attestation by the same identity does not verify an image, as with `cosign verify`. Where a registry has
 no referrers API, oras reads the OCI 1.1 fallback tag, so that case works too.
+
+`cosign sign` on a multi-platform tag signs the index, not the images in it. A
+signature on either one is accepted: the signed index lists the digest of every
+image it covers, and unpacker checks that the one it pulled is among them.
+`verification.subject` in `result.json` says which digest was signed. Two cases
+need a signature on the image itself (`cosign sign --recursive`): an image pulled
+by its own digest, where no index is involved, and one that sits in an index
+inside another index.
 
 Two things are deliberately not consulted, and both fail closed rather than
 passing: cosign's legacy `sha256-<hex>.sig` tag scheme, and signatures made

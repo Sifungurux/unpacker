@@ -63,11 +63,11 @@ func TestPull_SecondRunDropsEarlierReferrers(t *testing.T) {
 
 	run := func(wantReferrers int) {
 		t.Helper()
-		dgst, err := Pull(context.Background(), cfg)
+		pulled, err := Pull(context.Background(), cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := FetchReferrers(context.Background(), cfg, dgst); err != nil {
+		if _, err := FetchReferrers(context.Background(), cfg, pulled.Digest); err != nil {
 			t.Fatal(err)
 		}
 		dirs, _ := filepath.Glob(filepath.Join(cfg.OutputDir, "referrers", "*", "*"))

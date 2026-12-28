@@ -32,14 +32,31 @@ import (
 	"oras.land/oras-go/v2/registry/remote/retry"
 )
 
+// Pulled says what a reference resolved to.
+type Pulled struct {
+	// Digest is the manifest that was pulled, as the registry served it. For
+	// the crane path that is deliberately not the digest of the
+	// media-type-normalised manifest written to the OCI layout, which no
+	// registry knows about.
+	Digest string
+	// IndexDigest is the index the image was picked from, if there was one. It
+	// is only set when that index lists Digest itself, so whoever signed the
+	// index signed for this image too. `cosign sign` on a multi-platform tag
+	// signs the index and nothing else.
+	IndexDigest string
+}
+
+// Subjects are the digests that a referrer of this image can be attached to.
+func (p Pulled) Subjects() []string {
+	if p.IndexDigest == "" {
+		return []string{p.Digest}
+	}
+	return []string{p.Digest, p.IndexDigest}
+}
+
 // Pull pulls the image to <outputDir>/tmp/ and writes <outputDir>/manifest.json.
 // It tries oras-go first (OCI artifacts), then falls back to go-containerregistry (Docker images).
-//
-// It returns the digest the registry resolved the reference to. That is the
-// digest referrers are attached to, and for the crane path it is deliberately
-// the digest as served — not the digest of the media-type-normalised manifest
-// written to the OCI layout, which no registry knows about.
-func Pull(ctx context.Context, cfg *Config) (string, error) {
+func Pull(ctx context.Context, cfg *Config) (Pulled, error) {
 	tmpDir := filepath.Join(cfg.OutputDir, "tmp")
 	// Whatever a previous run left would be filed under this run's digest:
 	// the copy path takes every file in tmp/, and routing looks at what is
@@ -48,41 +65,41 @@ func Pull(ctx context.Context, cfg *Config) (string, error) {
 	// because a run that does not ask for referrers never gets that far.
 	for _, stale := range []string{"tmp", "referrers", "manifest.json"} {
 		if err := os.RemoveAll(filepath.Join(cfg.OutputDir, stale)); err != nil {
-			return "", fmt.Errorf("clear previous %s: %w", stale, err)
+			return Pulled{}, fmt.Errorf("clear previous %s: %w", stale, err)
 		}
 	}
 	if err := os.MkdirAll(tmpDir, 0755); err != nil {
-		return "", fmt.Errorf("create tmp dir: %w", err)
+		return Pulled{}, fmt.Errorf("create tmp dir: %w", err)
 	}
 
 	log.Printf("pulling %s with oras", cfg.Image)
 	orasDigest, orasErr := pullWithOras(ctx, cfg, tmpDir)
 	if orasErr == nil {
 		log.Printf("resolved %s to %s", cfg.Image, orasDigest)
-		return orasDigest, nil
+		return Pulled{Digest: orasDigest}, nil
 	}
 	// Out of time, a second attempt cannot succeed. Over a limit, it must not:
 	// crane reads a manifest of up to 100 MiB before unpacker sees its size.
 	if ctx.Err() != nil || errors.Is(orasErr, ErrLimit) {
-		return "", orasErr
+		return Pulled{}, orasErr
 	}
 
 	log.Printf("oras failed (%v) — falling back to go-containerregistry", orasErr)
 	if err := os.RemoveAll(tmpDir); err != nil {
-		return "", fmt.Errorf("clean partial oras output: %w", err)
+		return Pulled{}, fmt.Errorf("clean partial oras output: %w", err)
 	}
-	craneDigest, craneErr := pullWithCrane(ctx, cfg)
+	pulled, craneErr := pullWithCrane(ctx, cfg)
 	switch {
 	case craneErr == nil:
-		log.Printf("resolved %s to %s", cfg.Image, craneDigest)
-		return craneDigest, nil
+		log.Printf("resolved %s to %s", cfg.Image, pulled.Digest)
+		return pulled, nil
 	case errors.Is(orasErr, errUseCraneFallback):
 		// oras declined on purpose; it has nothing to say about the failure
-		return "", craneErr
+		return Pulled{}, craneErr
 	default:
 		// crane's error describes its own attempt, which can hide why the
 		// first one failed — e.g. a digest mismatch reported as a pull error.
-		return "", fmt.Errorf("oras: %w; crane fallback: %w", orasErr, craneErr)
+		return Pulled{}, fmt.Errorf("oras: %w; crane fallback: %w", orasErr, craneErr)
 	}
 }
 
@@ -504,7 +521,7 @@ func (b *limitedBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
+func pullWithCrane(ctx context.Context, cfg *Config) (Pulled, error) {
 	tmpDir := filepath.Join(cfg.OutputDir, "tmp")
 
 	opts := []crane.Option{crane.WithContext(ctx)}
@@ -515,14 +532,14 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 	if cfg.Platform != "" {
 		plat, err := v1.ParsePlatform(cfg.Platform)
 		if err != nil {
-			return "", fmt.Errorf("parse --platform %q: %w", cfg.Platform, err)
+			return Pulled{}, fmt.Errorf("parse --platform %q: %w", cfg.Platform, err)
 		}
 		opts = append(opts, crane.WithPlatform(plat))
 	}
 
 	auth, err := cfg.credentialsFor()
 	if err != nil {
-		return "", err
+		return Pulled{}, err
 	}
 	transport := remote.DefaultTransport
 	if cfg.Insecure {
@@ -532,7 +549,7 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 		// path carries more traffic than the oras one — every image index
 		// and every Docker manifest routes here.
 		if auth != nil && !cfg.AllowInsecureCredentials {
-			return "", fmt.Errorf("refusing to send credentials over unverified TLS to %s: "+
+			return Pulled{}, fmt.Errorf("refusing to send credentials over unverified TLS to %s: "+
 				"re-run with --insecure-allow-credentials if that is intended", cfg.Image)
 		}
 		transport = &http.Transport{
@@ -547,15 +564,31 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 	}
 	opts = append(opts, crane.WithTransport(manifestLimit{transport, cfg.Limits.withDefaults().MaxManifestBytes}))
 
-	img, err := crane.Pull(cfg.Image, opts...)
+	// What crane.Pull does, in two steps. The index has to come out of this same
+	// request: asked a second time, the registry could show a signed index for
+	// an image that was picked from another one.
+	desc, err := crane.Get(cfg.Image, opts...)
 	if err != nil {
-		return "", fmt.Errorf("crane pull: %w", err)
+		return Pulled{}, fmt.Errorf("crane pull: %w", err)
+	}
+	img, err := desc.Image()
+	if err != nil {
+		return Pulled{}, fmt.Errorf("crane pull: %w", err)
 	}
 	// Taken before the OCI relabelling below, which changes the manifest bytes
 	// and so its digest: referrers hang off the digest the registry serves.
 	servedDigest, err := img.Digest()
 	if err != nil {
-		return "", fmt.Errorf("resolve image digest: %w", err)
+		return Pulled{}, fmt.Errorf("resolve image digest: %w", err)
+	}
+	pulled := Pulled{Digest: servedDigest.String()}
+	if err := checkManifestDigest(img, pulled.Digest); err != nil {
+		return Pulled{}, err
+	}
+	if desc.MediaType.IsIndex() {
+		if pulled.IndexDigest, err = listingIndex(desc, servedDigest); err != nil {
+			return Pulled{}, err
+		}
 	}
 	img = ociImage{img, ctx, &sync.Mutex{}}
 
@@ -566,24 +599,24 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 	// leaving it unbounded would leave the limits covering the smaller half.
 	manifest, err := img.Manifest()
 	if err != nil {
-		return "", fmt.Errorf("read manifest: %w", err)
+		return Pulled{}, fmt.Errorf("read manifest: %w", err)
 	}
 	if n := len(manifest.Layers); n > maxLayers {
-		return "", tooManyLayers(n)
+		return Pulled{}, tooManyLayers(n)
 	}
 	budget := newImageBudget(cfg.Limits)
 	if err := budget.chargeMetadata(ocispec.Descriptor{
 		Digest: digest.Digest(manifest.Config.Digest.String()),
 		Size:   manifest.Config.Size,
 	}); err != nil {
-		return "", err
+		return Pulled{}, err
 	}
 	if len(manifest.Layers) == 0 {
-		return "", fmt.Errorf("image %s lists no layers: nothing to unpack", servedDigest)
+		return Pulled{}, fmt.Errorf("image %s lists no layers: nothing to unpack", servedDigest)
 	}
 	if cfg.Platform != "" {
 		if err := checkPlatform(img, cfg.Platform); err != nil {
-			return "", err
+			return Pulled{}, err
 		}
 	}
 	for _, desc := range manifest.Layers {
@@ -591,7 +624,7 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 			Digest: digest.Digest(desc.Digest.String()),
 			Size:   desc.Size,
 		}); err != nil {
-			return "", err
+			return Pulled{}, err
 		}
 	}
 
@@ -599,23 +632,63 @@ func pullWithCrane(ctx context.Context, cfg *Config) (string, error) {
 	// tag annotation is required so umoci can resolve the image by name.
 	p, err := layout.Write(tmpDir, empty.Index)
 	if err != nil {
-		return "", fmt.Errorf("create OCI layout: %w", err)
+		return Pulled{}, fmt.Errorf("create OCI layout: %w", err)
 	}
 	if err := p.AppendImage(img, layout.WithAnnotations(map[string]string{
 		"org.opencontainers.image.ref.name": "latest",
 	})); err != nil {
-		return "", fmt.Errorf("append image to layout: %w", err)
+		return Pulled{}, fmt.Errorf("append image to layout: %w", err)
 	}
 
 	// write manifest.json from the image manifest
 	rawManifest, err := img.RawManifest()
 	if err != nil {
-		return "", fmt.Errorf("get manifest: %w", err)
+		return Pulled{}, fmt.Errorf("get manifest: %w", err)
 	}
 	if err := os.WriteFile(filepath.Join(cfg.OutputDir, "manifest.json"), rawManifest, 0644); err != nil {
-		return "", err
+		return Pulled{}, err
 	}
-	return servedDigest.String(), nil
+	return pulled, nil
+}
+
+// checkManifestDigest hashes the manifest itself. go-containerregistry does so
+// too, but has let a registry answer for a digest with other bytes before, and
+// signatures are checked against nothing but this digest.
+func checkManifestDigest(img v1.Image, served string) error {
+	raw, err := img.RawManifest()
+	if err != nil {
+		return fmt.Errorf("read manifest: %w", err)
+	}
+	want, err := digest.Parse(served)
+	if err != nil {
+		return fmt.Errorf("parse manifest digest %q: %w", served, err)
+	}
+	if got := want.Algorithm().FromBytes(raw); got != want {
+		return fmt.Errorf("manifest %s was served with content that hashes to %s", want, got)
+	}
+	return nil
+}
+
+// listingIndex returns the digest of the index in desc if it lists image, and
+// "" if it does not: the image then came through an index inside this one. A
+// signature on the outer index covers that too, but only by way of a manifest
+// that is not at hand to check.
+func listingIndex(desc *remote.Descriptor, image v1.Hash) (string, error) {
+	var index struct {
+		Manifests []struct {
+			Digest string `json:"digest"`
+		} `json:"manifests"`
+	}
+	if err := json.Unmarshal(desc.Manifest, &index); err != nil {
+		return "", fmt.Errorf("parse index %s: %w", desc.Digest, err)
+	}
+	for _, m := range index.Manifests {
+		if m.Digest == image.String() {
+			algorithm := digest.Digest(desc.Digest.String()).Algorithm()
+			return algorithm.FromBytes(desc.Manifest).String(), nil
+		}
+	}
+	return "", nil
 }
 
 // checkPlatform holds an image to --platform by what its own config says.

@@ -86,9 +86,10 @@ type Verification struct {
 	Identity        string   `json:"identity,omitempty"`
 	OIDCIssuer      string   `json:"oidcIssuer,omitempty"`
 	KeyPath         string   `json:"keyPath,omitempty"`
-	TrustSource     string   `json:"trustSource"`     // "public", "trusted-root", "tuf"
-	TimestampSource string   `json:"timestampSource"` // see observerOptions
-	Bundles         []string `json:"bundles"`         // digests of the bundles checked
+	TrustSource     string   `json:"trustSource"`       // "public", "trusted-root", "tuf"
+	TimestampSource string   `json:"timestampSource"`   // see observerOptions
+	Bundles         []string `json:"bundles"`           // digests of the bundles checked
+	Subject         string   `json:"subject,omitempty"` // the digest the accepted signature covers
 	Verified        bool     `json:"verified"`
 	Error           string   `json:"error,omitempty"`
 }
@@ -261,43 +262,47 @@ func observerOptions(tm root.TrustedMaterial) ([]verify.VerifierOption, string, 
 	}
 }
 
-// Verify checks the signatures attached to resolvedDigest, and is a
-// precondition of unpacking rather than a step after it.
+// Verify checks the signatures attached to the subjects, and is a precondition
+// of unpacking rather than a step after it. A signature over any one of them is
+// enough, so each has to vouch for the image by itself: see Pulled.
 //
-// bundles are the sigstore bundles FetchReferrers already wrote to disk. Every
-// one of them has been digest-verified against its descriptor and checked to
-// name resolvedDigest as its subject before it gets here.
-func Verify(ctx context.Context, cfg *Config, trust *Trust, resolvedDigest string, result *Result) (*Verification, error) {
+// The bundles are those FetchReferrers already wrote to disk. Every one of them
+// has been digest-verified against its descriptor and checked to name the
+// subject it is filed under before it gets here.
+func Verify(ctx context.Context, cfg *Config, trust *Trust, result *Result, subjects ...string) (*Verification, error) {
 	rec := cfg.Verify.Record()
-	err := verifyBundles(ctx, cfg, trust, resolvedDigest, result, rec)
+	err := verifyBundles(ctx, cfg, trust, result, subjects, rec)
 	if err != nil {
 		rec.Error = err.Error()
 	}
 	return rec, err
 }
 
-func verifyBundles(ctx context.Context, cfg *Config, trust *Trust, resolvedDigest string, result *Result, rec *Verification) error {
+func verifyBundles(ctx context.Context, cfg *Config, trust *Trust, result *Result, subjects []string, rec *Verification) error {
 	rec.TrustSource = trust.source
-	subject, err := digest.Parse(resolvedDigest)
-	if err != nil {
-		return fmt.Errorf("parse resolved digest %q: %w", resolvedDigest, err)
+	verifiers := map[string]*signatureVerifier{}
+	for _, s := range subjects {
+		subject, err := digest.Parse(s)
+		if err != nil {
+			return fmt.Errorf("parse resolved digest %q: %w", s, err)
+		}
+		if verifiers[s], err = newSignatureVerifier(trust, subject); err != nil {
+			return err
+		}
 	}
-	sv, err := newSignatureVerifier(trust, subject)
-	if err != nil {
-		return err
-	}
-	timestampSource := sv.timestampSource
+	timestampSource := trust.timestampSource
 
-	paths := bundlePaths(cfg, result)
-	if len(paths) == 0 {
+	bundles := attachedBundles(cfg, result, verifiers)
+	if len(bundles) == 0 {
 		return fmt.Errorf("%w: no %s referrer attached to %s: nothing to verify "+
 			"(cosign's default tag scheme is not consulted — sign with COSIGN_EXPERIMENTAL=1 and --registry-referrers-mode oci-1-1)",
-			ErrVerification, CosignBundleArtifactType, resolvedDigest)
+			ErrVerification, CosignBundleArtifactType, strings.Join(subjects, " or to its index "))
 	}
 
 	var lastErr error
 	maxBundle := cfg.Limits.withDefaults().MaxManifestBytes
-	for _, path := range paths {
+	for _, attached := range bundles {
+		path, sv := attached.path, verifiers[attached.subject]
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -335,7 +340,8 @@ func verifyBundles(ctx context.Context, cfg *Config, trust *Trust, resolvedDiges
 		// digest and the identity, so anything that satisfies it is a
 		// signature by someone trusted over this exact image.
 		rec.Verified = true
-		log.Printf("verified %s against %s (%s trust, %s timestamp)", resolvedDigest, filepath.Base(path), sv.source, rec.TimestampSource)
+		rec.Subject = attached.subject
+		log.Printf("verified %s against %s (%s trust, %s timestamp)", attached.subject, filepath.Base(path), sv.source, rec.TimestampSource)
 		return nil
 	}
 
@@ -495,21 +501,24 @@ func policyOptions(v VerifyConfig) ([]verify.PolicyOption, error) {
 	return []verify.PolicyOption{verify.WithCertificateIdentity(id)}, nil
 }
 
-// bundlePaths finds the sigstore bundles among what FetchReferrers downloaded.
-func bundlePaths(cfg *Config, result *Result) []string {
-	var paths []string
+type attachedBundle struct{ path, subject string }
+
+// attachedBundles finds the sigstore bundles among what FetchReferrers
+// downloaded, leaving out any that is attached to something else.
+func attachedBundles(cfg *Config, result *Result, verifiers map[string]*signatureVerifier) []attachedBundle {
+	var bundles []attachedBundle
 	for _, ref := range result.Referrers {
-		if ref.ArtifactType != CosignBundleArtifactType {
+		if ref.ArtifactType != CosignBundleArtifactType || verifiers[ref.Subject] == nil {
 			continue
 		}
 		for _, name := range ref.Files {
 			if name == "manifest.json" {
 				continue
 			}
-			paths = append(paths, filepath.Join(cfg.OutputDir, ref.Path, name))
+			bundles = append(bundles, attachedBundle{filepath.Join(cfg.OutputDir, ref.Path, name), ref.Subject})
 		}
 	}
-	return paths
+	return bundles
 }
 
 func hexDigestBytes(d digest.Digest) ([]byte, error) {

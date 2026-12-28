@@ -18,9 +18,11 @@ import (
 
 // Result is written to <output-dir>/result.json by every run.
 type Result struct {
-	Image     string     `json:"image"`
-	Digest    string     `json:"digest"`
-	Referrers []Referrer `json:"referrers"`
+	Image  string `json:"image"`
+	Digest string `json:"digest"`
+	// IndexDigest is the multi-platform index Digest was picked from.
+	IndexDigest string     `json:"indexDigest,omitempty"`
+	Referrers   []Referrer `json:"referrers"`
 	// SkippedReferrers were listed by the registry but not downloaded.
 	SkippedReferrers []SkippedReferrer `json:"skippedReferrers,omitempty"`
 	// Omitted says what the artifact held that is not in image/: links and
@@ -50,6 +52,7 @@ type Referrer struct {
 	ArtifactType string            `json:"artifactType"`
 	MediaType    string            `json:"mediaType"`
 	Digest       string            `json:"digest"`
+	Subject      string            `json:"subject"` // what it is attached to: the image or its index
 	Size         int64             `json:"size"`
 	Path         string            `json:"path"`  // relative to the output dir
 	Files        []string          `json:"files"` // written inside Path
@@ -61,22 +64,22 @@ type Referrer struct {
 type SkippedReferrer struct {
 	ArtifactType string `json:"artifactType"`
 	Digest       string `json:"digest"`
+	Subject      string `json:"subject"` // what the registry listed it under
 	Reason       string `json:"reason"`
 }
 
-// FetchReferrers queries the OCI 1.1 referrers API for subjectDigest and
+// FetchReferrers queries the OCI 1.1 referrers API for each of the subjects and
 // downloads every attached artifact to <output-dir>/referrers/<type>/<digest>/.
+// The limits are for all subjects together.
 // On failure the result still lists what was written before it.
 //
 // Registries that predate OCI 1.1 are a no-op, not a failure: oras falls back
 // to the referrers tag schema, and when that is absent too the answer is simply
 // an empty list. Only a transport or verification failure is an error.
-func FetchReferrers(ctx context.Context, cfg *Config, subjectDigest string) (*Result, error) {
-	result := &Result{Image: cfg.Image, Digest: subjectDigest, Referrers: []Referrer{}}
-
-	subject, err := digest.Parse(subjectDigest)
-	if err != nil {
-		return nil, fmt.Errorf("parse subject digest %q: %w", subjectDigest, err)
+func FetchReferrers(ctx context.Context, cfg *Config, subjects ...string) (*Result, error) {
+	result := &Result{Image: cfg.Image, Referrers: []Referrer{}}
+	if len(subjects) > 0 {
+		result.Digest = subjects[0]
 	}
 
 	repo, err := newOrasRepository(cfg)
@@ -93,52 +96,62 @@ func FetchReferrers(ctx context.Context, cfg *Config, subjectDigest string) (*Re
 	// artifact's.
 	budget := newDownloadBudget(cfg.Limits)
 
-	var descs []ocispec.Descriptor
+	type listed struct {
+		ocispec.Descriptor
+		subject digest.Digest
+	}
+	var descs []listed
 	seen := map[digest.Digest]bool{} // pages may overlap; one directory per digest
-	err = repo.Referrers(ctx, ocispec.Descriptor{Digest: subject}, "", func(refs []ocispec.Descriptor) error {
-		for _, d := range refs {
-			if !seen[d.Digest] {
-				seen[d.Digest] = true
-				if err := budget.retain(d.MediaType, d.ArtifactType); err != nil {
-					return err
+	for _, s := range subjects {
+		subject, err := digest.Parse(s)
+		if err != nil {
+			return nil, fmt.Errorf("parse subject digest %q: %w", s, err)
+		}
+		before := len(descs)
+		err = repo.Referrers(ctx, ocispec.Descriptor{Digest: subject}, "", func(refs []ocispec.Descriptor) error {
+			for _, d := range refs {
+				if !seen[d.Digest] {
+					seen[d.Digest] = true
+					if err := budget.retain(d.MediaType, d.ArtifactType); err != nil {
+						return err
+					}
+					// Nothing else is taken from the listing. No digest covers it,
+					// so annotations come from the referrer's own manifest.
+					descs = append(descs, listed{ocispec.Descriptor{
+						MediaType: d.MediaType, ArtifactType: d.ArtifactType, Digest: d.Digest, Size: d.Size}, subject})
 				}
-				// Nothing else is taken from the listing. No digest covers it,
-				// so annotations come from the referrer's own manifest.
-				descs = append(descs, ocispec.Descriptor{
-					MediaType: d.MediaType, ArtifactType: d.ArtifactType, Digest: d.Digest, Size: d.Size})
 			}
+			// Checked per page: a registry that never stops paging would
+			// otherwise never reach the check.
+			if max := cfg.maxReferrers(); len(descs) > max {
+				return limitErrorf("registry listed %d referrers for %s, over the limit of %d (--max-referrers)",
+					len(descs), strings.Join(subjects, " and "), max)
+			}
+			return nil
+		})
+		switch {
+		case errors.Is(err, errdef.ErrUnsupported):
+			log.Printf("registry does not support the referrers API — no referrers fetched for %s", subject)
+		case errors.Is(err, errdef.ErrTooManyPages):
+			return nil, limitErrorf("referrers listing for %s never ended: %v (--max-referrers)", subject, err)
+		case err != nil:
+			return nil, fmt.Errorf("query referrers for %s: %w", subject, err)
+		case len(descs) == before:
+			log.Printf("no referrers found for %s (the registry may not implement the referrers API)", subject)
 		}
-		// Checked per page: a registry that never stops paging would
-		// otherwise never reach the check.
-		if max := cfg.maxReferrers(); len(descs) > max {
-			return limitErrorf("registry listed %d referrers for %s, over the limit of %d (--max-referrers)",
-				len(descs), subjectDigest, max)
-		}
-		return nil
-	})
-	switch {
-	case errors.Is(err, errdef.ErrUnsupported):
-		log.Printf("registry does not support the referrers API — no referrers fetched for %s", subjectDigest)
-		return result, nil
-	case errors.Is(err, errdef.ErrTooManyPages):
-		return nil, limitErrorf("referrers listing for %s never ended: %v (--max-referrers)", subjectDigest, err)
-	case err != nil:
-		return nil, fmt.Errorf("query referrers for %s: %w", subjectDigest, err)
-	case len(descs) == 0:
-		log.Printf("no referrers found for %s (the registry may not implement the referrers API)", subjectDigest)
-		return result, nil
 	}
 
 	baseDir := filepath.Join(cfg.OutputDir, "referrers")
 	for _, desc := range descs {
-		ref, err := downloadReferrer(ctx, repo, desc, baseDir, subject, budget)
+		ref, err := downloadReferrer(ctx, repo, desc.Descriptor, baseDir, desc.subject, budget)
 		if err != nil {
 			// What did land goes back with the error, for the record.
 			return result, err
 		}
 		if ref.Digest == "" {
 			result.SkippedReferrers = append(result.SkippedReferrers, SkippedReferrer{
-				ArtifactType: ref.ArtifactType, Digest: desc.Digest.String(), Reason: "no subject"})
+				ArtifactType: ref.ArtifactType, Digest: desc.Digest.String(),
+				Subject: desc.subject.String(), Reason: "no subject"})
 			continue
 		}
 		log.Printf("referrer %s (%s) -> %s", desc.Digest, ref.ArtifactType, ref.Path)
@@ -226,6 +239,7 @@ func downloadReferrer(ctx context.Context, repo content.Fetcher, desc ocispec.De
 		ArtifactType: artifactType,
 		MediaType:    desc.MediaType,
 		Digest:       desc.Digest.String(),
+		Subject:      subject.String(),
 		Size:         desc.Size,
 		Path:         relPath,
 		Files:        []string{"manifest.json"},
