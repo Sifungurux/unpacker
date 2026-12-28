@@ -100,7 +100,7 @@ unpacker --public --with-referrers --output-dir ./output ghcr.io/myorg/app:v1
 }
 ```
 
-Registries that predate OCI 1.1 are **a no-op, not a failure**: unpacker logs that nothing was found and still writes `result.json` with an empty list, so a consumer can tell "asked and found none" apart from "never asked". A referrer that *is* advertised but cannot be fetched or fails digest verification **is** fatal, and no `image/` is published. Artifact types and title annotations come from the registry, so both are reduced to a single safe path element before anything is written.
+Registries that predate OCI 1.1 are **a no-op, not a failure**: unpacker logs that nothing was found and still writes `result.json` with an empty list, so a consumer can tell "asked and found none" apart from "never asked". A referrer whose manifest has no `subject` is not downloaded, because nothing ties it to the image; `result.json` lists it under `skippedReferrers` with its type, digest and reason. A referrer that *is* advertised but cannot be fetched or fails digest verification **is** fatal, and no `image/` is published. Artifact types and title annotations come from the registry, so both are reduced to a single safe path element before anything is written.
 
 For the crane fallback path the subject is the digest **as the registry served it**, not the digest of the media-type-normalised manifest written to the OCI layout — referrers hang off the former.
 
@@ -390,8 +390,10 @@ deliberate and unambiguous.
 against a Rekor-v2 cluster with no timestamp authority there is no signed
 attestation of *when* a signature was made. Log inclusion is still fully
 verified; only the time is unproven, and the field says `none-rekor-v2` rather
-than implying the log vouched for it. Add a timestamp authority to the cluster
-if you need that gap closed.
+than implying the log vouched for it. Such a signature only verifies while its
+certificate is valid, which for Fulcio is ten minutes. Add a timestamp authority
+to the cluster to close that gap. Rekor v1 does sign the time, and unpacker uses
+it when there is no timestamp authority; the field then says `Tlog`.
 
 A trusted root with neither a Rekor log nor a timestamp authority is refused
 outright: nothing would attest to the signature at all.

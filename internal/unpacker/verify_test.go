@@ -3,13 +3,17 @@ package unpacker
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/registry"
 	digest "github.com/opencontainers/go-digest"
@@ -36,6 +40,12 @@ const (
 // with no TSA either there is no observer timestamp at all.
 func signEntity(t *testing.T, artifact []byte, identity, issuer string, rekorV2 bool) (*sgtest.TestEntity, string) {
 	t.Helper()
+	return signEntityOn(t, artifact, identity, issuer, rekorV2, !rekorV2)
+}
+
+// signEntityOn is signEntity with the timestamp authority chosen separately.
+func signEntityOn(t *testing.T, artifact []byte, identity, issuer string, rekorV2, withTSA bool) (*sgtest.TestEntity, string) {
+	t.Helper()
 
 	sigstore, err := sgtest.NewVirtualSigstore()
 	if err != nil {
@@ -44,7 +54,13 @@ func signEntity(t *testing.T, artifact []byte, identity, issuer string, rekorV2 
 
 	var entity *sgtest.TestEntity
 	if rekorV2 {
-		entity, err = sigstore.SignWithVersion(identity, issuer, artifact, "0.0.2")
+		// Not SignWithVersion: its version is the bundle's, and the log entry
+		// it makes is still Rekor v1 with a signed time. This one is really v2,
+		// and takes a statement, so it is given the one cosign signs.
+		sum := sha256.Sum256(artifact)
+		entity, err = sigstore.AttestHashedRekordV2(identity, issuer, []byte(fmt.Sprintf(
+			`{"_type":"https://in-toto.io/Statement/v1","subject":[{"digest":{"sha256":"%x"}}],"predicateType":%q,"predicate":{}}`,
+			sum, cosignSignPredicateType)))
 	} else {
 		entity, err = sigstore.Sign(identity, issuer, artifact)
 	}
@@ -57,7 +73,7 @@ func signEntity(t *testing.T, artifact []byte, identity, issuer string, rekorV2 
 	// trust from a trusted_root.json the way a private cluster ships one, not
 	// about handing it an in-memory object.
 	tsas := sigstore.TimestampingAuthorities()
-	if rekorV2 {
+	if !withTSA {
 		tsas = nil
 	}
 	tr, err := root.NewTrustedRoot(root.TrustedRootMediaType01,
@@ -157,6 +173,49 @@ func TestVerify_KeylessRekorV2RecordsNoTimestamp(t *testing.T) {
 	}
 	if got := observedTimestamp(res, sv.timestampSource); got != "none-rekor-v2" {
 		t.Errorf("timestampSource = %q, want none-rekor-v2 -- the gap must be visible in result.json", got)
+	}
+}
+
+// Fulcio certificates live for ten minutes, so a signature is nearly always
+// checked after its certificate expired. Without a timestamp authority only the
+// log can say it was made in time: Rekor v1 does, Rekor v2 does not. The fake
+// clock matters, as a signature seconds old passes on the current time alone.
+func TestVerify_OldSignatureWithoutTSA(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		rekorV2  bool
+		identity string
+		wantErr  string // empty means it verifies
+	}{
+		{"rekor v1", false, testIdentity, ""},
+		{"rekor v1, wrong identity", false, `^https://github\.com/someone-else/.*$`, "no matching CertificateIdentity"},
+		{"rekor v2", true, testIdentity, "certificate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				artifact := []byte("an artifact")
+				entity, trustedRoot := signEntityOn(t, artifact, testIdentity, testIssuer, tc.rekorV2, false)
+				time.Sleep(30 * time.Minute)
+
+				sv := verifierFor(t, digest.FromBytes(artifact), trustedRoot, tc.identity, testIssuer)
+				res, err := sv.verifyEntity(entity)
+				if tc.wantErr != "" {
+					if err == nil {
+						t.Fatal("expected the signature to be refused")
+					}
+					if !strings.Contains(err.Error(), tc.wantErr) {
+						t.Errorf("error = %q, want it to mention %q", err, tc.wantErr)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("the log attests that this was signed in time: %v", err)
+				}
+				if got := observedTimestamp(res, sv.timestampSource); got != "Tlog" {
+					t.Errorf("timestampSource = %q, want Tlog", got)
+				}
+			})
+		})
 	}
 }
 

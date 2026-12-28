@@ -566,6 +566,16 @@ contract_suite() {
   out="$w/o6b"; run "$out" -p --with-referrers "$reg/c/one:v1"
   check "6: no referrers API is exit 0" [ "$code" -eq 0 ]
   check "6: asked and found none is an empty list" [ "$(json "$out" '.referrers | length')" = 0 ]
+  # An image listed as a referrer, through the fallback tag: it has no subject.
+  digest=$(oras manifest fetch --plain-http --descriptor "$reg/c/plain:v1" | jq -r .digest)
+  (cd "$w"
+   oras push "$reg/c/plain:other" --plain-http "layer1.tgz:$FLUX_MEDIATYPE"
+   oras manifest fetch --plain-http --descriptor "$reg/c/plain:other" \
+     | jq '{schemaVersion: 2, mediaType: "application/vnd.oci.image.index.v1+json", manifests: [.]}' > fallback.json
+   oras manifest push --plain-http "$reg/c/plain:${digest/:/-}" fallback.json) > /dev/null
+  out="$w/o6c"; run "$out" -p --with-referrers --mediatype text/plain "$reg/c/plain:v1"
+  check "6: a referrer without a subject is exit 0" [ "$code" -eq 0 ]
+  check "6: and is recorded as skipped" [ "$(json "$out" '.skippedReferrers[0].reason')" = "no subject" ]
 
   echo "==> 7. Limits"
   # A repository nothing else reads, so any blob GET in the log is this run's.

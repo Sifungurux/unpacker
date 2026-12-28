@@ -252,12 +252,9 @@ func observerOptions(tm root.TrustedMaterial) ([]verify.VerifierOption, string, 
 	case hasTSA:
 		return append(opts, verify.WithSignedTimestamps(1)), "tsa", nil
 	case hasRekor:
-		// Rekor v1 supplies an integrated timestamp; v2 does not, and the
-		// verifier cannot tell which until it sees the entry. Asking for the
-		// current time covers both: a v1 entry still has its inclusion
-		// verified above, and a v2 entry is not rejected for lacking a
-		// promise it never issues.
-		return append(opts, verify.WithCurrentTime()), "rekor", nil
+		// Rekor v1 signs the time it logged a signature. Rekor v2 does not,
+		// which is what clockVerifier is for.
+		return append(opts, verify.WithIntegratedTimestamps(1)), "rekor", nil
 	default:
 		return nil, "", errors.New("the trusted root has no Rekor log and no timestamp authority, " +
 			"so nothing attests to this signature: verification cannot be meaningful against it")
@@ -356,6 +353,7 @@ func verifyBundles(ctx context.Context, cfg *Config, trust *Trust, resolvedDiges
 // identity or key policy.
 type Trust struct {
 	verifier        *verify.Verifier
+	clockVerifier   *verify.Verifier // second attempt, or nil: see verifyEntity
 	policyOpts      []verify.PolicyOption
 	source          string
 	timestampSource string
@@ -381,7 +379,14 @@ func ResolveTrust(ctx context.Context, v VerifyConfig) (*Trust, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build verifier: %w", err)
 	}
-	return &Trust{verifier: verifier, policyOpts: policyOpts, source: source, timestampSource: timestampSource}, nil
+	trust := &Trust{verifier: verifier, policyOpts: policyOpts, source: source, timestampSource: timestampSource}
+	if timestampSource == "rekor" {
+		trust.clockVerifier, err = verify.NewVerifier(tm, verify.WithTransparencyLog(1), verify.WithCurrentTime())
+		if err != nil {
+			return nil, fmt.Errorf("build verifier: %w", err)
+		}
+	}
+	return trust, nil
 }
 
 // signatureVerifier is a Trust bound to one digest. Applying it to a bundle is
@@ -408,6 +413,20 @@ func newSignatureVerifier(trust *Trust, subject digest.Digest) (*signatureVerifi
 
 func (s *signatureVerifier) verifyEntity(se verify.SignedEntity) (*verify.VerificationResult, error) {
 	res, err := s.verifier.Verify(se, s.policy)
+	if err != nil && s.clockVerifier != nil {
+		// A Rekor v2 entry carries no time, so its certificate can only be
+		// checked against the clock. These have to be two attempts: given both
+		// times at once, sigstore-go wants the certificate valid at each, and
+		// that refuses every signature older than its certificate.
+		var clockErr error
+		if res, clockErr = s.clockVerifier.Verify(se, s.policy); clockErr != nil {
+			// Both, because either one alone can hide the reason: the first
+			// is only "no timestamp" for v2, the second only "expired" for v1.
+			err = fmt.Errorf("by the log's time: %w; by the current time: %w", err, clockErr)
+		} else {
+			err = nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

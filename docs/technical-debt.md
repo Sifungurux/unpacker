@@ -2,7 +2,7 @@
 
 **Surveyed:** 2026-08-17 (D1–D12) · re-surveyed 2026-09-03 (D13–D19)
 **Commit:** `1dfa1d6` (v0.9.0) · ~4,400 lines Go including tests, plus a 427-line integration script
-**Status:** open: D7 and D18 by design, D16 (signing not yet exercised), D17 (needs a decision). See
+**Status:** open: D7 (decided, not scheduled) and D18 by design, D16 (no SBOM). See
 `hardening-2026-12.md` for the December 2026 pass.
 
 The second survey folds in what the 2026-08-31 supply-chain review left unfixed after v0.8.0
@@ -434,7 +434,7 @@ Document the verification command in the README so consumers can actually use it
 
 ## Tier 3 — gaps and decisions
 
-### D17 · ⛔ open · No notation verification
+### D17 · ✅ closed as not needed (2026-12-28) · No notation verification
 
 **What.** v0.9.0 added cosign. The review scoped notation as an explicit follow-up and it has
 not been started. Flux's OCIRepository CRD supports both providers, so a monitor tracking
@@ -578,18 +578,14 @@ Four small leftovers in unpacker, from the 2026-08-31 review's P3. Do them as se
 - ~~**D14** — `runUmoci` outside the limit system.~~ Done, by measuring rather than option (a); see
   `hardening-2026-12.md` F6.
 - ~~**D15** — no timeout, no signal handling.~~ Done, see `hardening-2026-12.md` F2.
-- **D16** — actions are pinned and signing is written, but it has not run yet: rehearse it with the
-  release workflow's `workflow_dispatch`. No SBOM.
-- **D17** — notation. Needs a decision on whether anything in the estate signs with it.
-- **D18** — subjectless referrer; needs registry evidence before tightening.
+- **D16** — releases are signed since v0.10.0. No SBOM.
+- ~~**D17** — notation.~~ Closed: nothing we gate on is signed with it. Reopen if that changes.
+- **D18** — subjectless referrer; now recorded in `result.json`. Rejecting needs registry evidence.
 - ~~**D19** — five small leftovers.~~ Done, except that `--platform all` was deliberately not
   built: it needs several OCI layouts and a different `image/` layout, which is a larger change
   than the rest of D19 combined. Run once per platform instead.
 
 ## Suggested order
 
-2. **D16** — sign the releases. Mostly workflow work, no code risk, and the credibility argument
-   writes itself now that v0.9.0 verifies signatures.
 4. **D18** — gather registry evidence, then either tighten or close it.
-5. **D17** — needs a decision from you more than it needs work.
-6. **D7** — last, and only with CI green.
+6. **D7** — last, and only with CI green. Decided 2026-12-28: `Pull` returns the type, in its own PR.
