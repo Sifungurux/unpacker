@@ -3,6 +3,7 @@ package unpacker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/static"
 	"github.com/google/go-containerregistry/pkg/v1/types"
+	digest "github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 // pushTestImage pushes a minimal image to the test registry and returns the full reference.
@@ -343,32 +346,53 @@ func TestPull_OCIImageManifest_ProducesAnUnpackableLayout(t *testing.T) {
 	}
 }
 
-// The crane path handles every Docker manifest, every index and every image
-// with an image config — the majority of pulls and the largest inputs. Bounding
-// only the oras path would have left the limits covering the smaller half.
-func TestPull_CraneRejectsOversizedLayerBeforeWriting(t *testing.T) {
+// Images have one size limit, --max-image-bytes, for the download as well. The
+// artifact limits used to apply here too, and refused any image with a layer
+// over 512 MiB or more than 1 GiB to download.
+func TestPull_ImagesAreHeldToTheImageLimit(t *testing.T) {
 	addr := startRegistry(t, "")
-	image := pushOCIIndex(t, addr, "test/craneoversize")
-
-	outputDir := t.TempDir()
-	cfg := &Config{
-		Image:     image,
-		OutputDir: outputDir,
-		Insecure:  true,
-		Creds:     &Credentials{Public: true},
-		Limits:    Limits{MaxFileBytes: 1, MaxTotalBytes: 1 << 20, MaxEntries: 10},
+	ref := addr + "/test/imagelimit:latest"
+	img, err := mutate.AppendLayers(empty.Image, static.NewLayer(make([]byte, 64<<10), types.OCILayer))
+	if err != nil {
+		t.Fatalf("build test image: %v", err)
+	}
+	if err := crane.Push(img, ref, crane.Insecure); err != nil {
+		t.Fatalf("push test image: %v", err)
 	}
 
-	_, err := Pull(context.Background(), cfg)
-	if err == nil {
-		t.Fatal("expected a layer over --max-file-bytes to be rejected on the crane path")
+	// Below the layer but above the manifest, which is charged before anything
+	// can tell an image from an artifact.
+	cfg, _ := orasTestConfig(t, ref)
+	cfg.Limits = Limits{MaxFileBytes: 32 << 10, MaxTotalBytes: 32 << 10, MaxEntries: 1}
+	if _, err := Pull(context.Background(), cfg); err != nil {
+		t.Errorf("Pull: %v: the artifact limits are not for images", err)
 	}
-	if !strings.Contains(err.Error(), "--max-file-bytes") {
-		t.Errorf("error = %q, want it to name --max-file-bytes", err)
-	}
+}
 
-	// crane.Pull is lazy, so the rejection lands before any blob is written.
-	if _, statErr := os.Stat(filepath.Join(outputDir, "tmp", "blobs")); !os.IsNotExist(statErr) {
+// The limit is shared by all layers and applied to what the manifest declares,
+// so nothing has been requested yet, let alone written.
+func TestPull_CraneRejectsOversizedImageBeforeWriting(t *testing.T) {
+	layer := func(name string) map[string]any {
+		return map[string]any{"mediaType": ocispec.MediaTypeImageLayerGzip,
+			"digest": digest.FromString(name).String(), "size": 6 << 30}
+	}
+	m, err := json.Marshal(map[string]any{
+		"schemaVersion": 2,
+		"mediaType":     ocispec.MediaTypeImageManifest,
+		"config": map[string]any{"mediaType": ocispec.MediaTypeImageConfig,
+			"digest": digest.FromString("config").String(), "size": 2},
+		"layers": []any{layer("one"), layer("two")}, // each is under the 10 GiB default
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, tmpDir := orasTestConfig(t, hostileRegistry(t, m, nil)+"/test/craneoversize:v1")
+
+	_, err = Pull(context.Background(), cfg)
+	if !errors.Is(err, ErrLimit) || !strings.Contains(err.Error(), "--max-image-bytes") {
+		t.Errorf("error = %v, want a limit error naming --max-image-bytes", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(tmpDir, "blobs")); !os.IsNotExist(statErr) {
 		t.Errorf("blobs/ exists; want nothing written for a rejected pull")
 	}
 }

@@ -217,7 +217,7 @@ func rootCmd() *cobra.Command {
 	cmd.Flags().IntVar(&maxEntries, "max-entries", unpacker.DefaultMaxEntries,
 		"Maximum number of entries in an archive")
 	cmd.Flags().Int64Var(&maxImageBytes, "max-image-bytes", unpacker.DefaultMaxImageBytes,
-		"Maximum bytes a container image may expand to, counting 4 KiB per entry")
+		"Maximum bytes a container image may download, or expand to at 4 KiB per entry")
 	cmd.Flags().Int64Var(&maxManifestBytes, "max-manifest-bytes", unpacker.DefaultMaxManifestBytes,
 		"Maximum bytes in one manifest, image config or signature bundle")
 	cmd.Flags().IntVar(&maxReferrers, "max-referrers", unpacker.DefaultMaxReferrers,
