@@ -3,13 +3,17 @@ package unpacker
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/registry"
 	digest "github.com/opencontainers/go-digest"
@@ -36,6 +40,12 @@ const (
 // with no TSA either there is no observer timestamp at all.
 func signEntity(t *testing.T, artifact []byte, identity, issuer string, rekorV2 bool) (*sgtest.TestEntity, string) {
 	t.Helper()
+	return signEntityOn(t, artifact, identity, issuer, rekorV2, !rekorV2)
+}
+
+// signEntityOn is signEntity with the timestamp authority chosen separately.
+func signEntityOn(t *testing.T, artifact []byte, identity, issuer string, rekorV2, withTSA bool) (*sgtest.TestEntity, string) {
+	t.Helper()
 
 	sigstore, err := sgtest.NewVirtualSigstore()
 	if err != nil {
@@ -44,7 +54,13 @@ func signEntity(t *testing.T, artifact []byte, identity, issuer string, rekorV2 
 
 	var entity *sgtest.TestEntity
 	if rekorV2 {
-		entity, err = sigstore.SignWithVersion(identity, issuer, artifact, "0.0.2")
+		// Not SignWithVersion: its version is the bundle's, and the log entry
+		// it makes is still Rekor v1 with a signed time. This one is really v2,
+		// and takes a statement, so it is given the one cosign signs.
+		sum := sha256.Sum256(artifact)
+		entity, err = sigstore.AttestHashedRekordV2(identity, issuer, []byte(fmt.Sprintf(
+			`{"_type":"https://in-toto.io/Statement/v1","subject":[{"digest":{"sha256":"%x"}}],"predicateType":%q,"predicate":{}}`,
+			sum, cosignSignPredicateType)))
 	} else {
 		entity, err = sigstore.Sign(identity, issuer, artifact)
 	}
@@ -57,7 +73,7 @@ func signEntity(t *testing.T, artifact []byte, identity, issuer string, rekorV2 
 	// trust from a trusted_root.json the way a private cluster ships one, not
 	// about handing it an in-memory object.
 	tsas := sigstore.TimestampingAuthorities()
-	if rekorV2 {
+	if !withTSA {
 		tsas = nil
 	}
 	tr, err := root.NewTrustedRoot(root.TrustedRootMediaType01,
@@ -99,15 +115,28 @@ func normaliseLogIDs(logs map[string]*root.TransparencyLog) map[string]*root.Tra
 // trusted_root.json, which is the path a private cluster takes.
 func verifierFor(t *testing.T, subject digest.Digest, trustedRoot, identity, issuer string) *signatureVerifier {
 	t.Helper()
-	sv, err := newSignatureVerifier(VerifyConfig{
+	trust, err := ResolveTrust(context.Background(), VerifyConfig{
 		CosignIdentity:   identity,
 		CosignOIDCIssuer: issuer,
 		TrustedRootPath:  trustedRoot,
-	}, subject)
+	})
+	if err != nil {
+		t.Fatalf("ResolveTrust: %v", err)
+	}
+	sv, err := newSignatureVerifier(trust, subject)
 	if err != nil {
 		t.Fatalf("newSignatureVerifier: %v", err)
 	}
 	return sv
+}
+
+// resolveAndVerify is the two halves of a verify run back to back.
+func resolveAndVerify(cfg *Config, resolvedDigest string, result *Result) (*Verification, error) {
+	trust, err := ResolveTrust(context.Background(), cfg.Verify)
+	if err != nil {
+		return cfg.Verify.Record(), err
+	}
+	return Verify(context.Background(), cfg, trust, resolvedDigest, result)
 }
 
 // The Rekor v1 path, where the log's inclusion promise supplies an integrated
@@ -121,8 +150,8 @@ func TestVerify_KeylessRekorV1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a correctly signed artifact should verify: %v", err)
 	}
-	if sv.trustSource != "trusted-root" {
-		t.Errorf("trustSource = %q, want trusted-root", sv.trustSource)
+	if sv.source != "trusted-root" {
+		t.Errorf("trustSource = %q, want trusted-root", sv.source)
 	}
 	if got := observedTimestamp(res, sv.timestampSource); got == "none-rekor-v2" {
 		t.Errorf("timestampSource = %q, want an observed timestamp on the v1 path", got)
@@ -144,6 +173,49 @@ func TestVerify_KeylessRekorV2RecordsNoTimestamp(t *testing.T) {
 	}
 	if got := observedTimestamp(res, sv.timestampSource); got != "none-rekor-v2" {
 		t.Errorf("timestampSource = %q, want none-rekor-v2 -- the gap must be visible in result.json", got)
+	}
+}
+
+// Fulcio certificates live for ten minutes, so a signature is nearly always
+// checked after its certificate expired. Without a timestamp authority only the
+// log can say it was made in time: Rekor v1 does, Rekor v2 does not. The fake
+// clock matters, as a signature seconds old passes on the current time alone.
+func TestVerify_OldSignatureWithoutTSA(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		rekorV2  bool
+		identity string
+		wantErr  string // empty means it verifies
+	}{
+		{"rekor v1", false, testIdentity, ""},
+		{"rekor v1, wrong identity", false, `^https://github\.com/someone-else/.*$`, "no matching CertificateIdentity"},
+		{"rekor v2", true, testIdentity, "certificate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				artifact := []byte("an artifact")
+				entity, trustedRoot := signEntityOn(t, artifact, testIdentity, testIssuer, tc.rekorV2, false)
+				time.Sleep(30 * time.Minute)
+
+				sv := verifierFor(t, digest.FromBytes(artifact), trustedRoot, tc.identity, testIssuer)
+				res, err := sv.verifyEntity(entity)
+				if tc.wantErr != "" {
+					if err == nil {
+						t.Fatal("expected the signature to be refused")
+					}
+					if !strings.Contains(err.Error(), tc.wantErr) {
+						t.Errorf("error = %q, want it to mention %q", err, tc.wantErr)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("the log attests that this was signed in time: %v", err)
+				}
+				if got := observedTimestamp(res, sv.timestampSource); got != "Tlog" {
+					t.Errorf("timestampSource = %q, want Tlog", got)
+				}
+			})
+		})
 	}
 }
 
@@ -304,7 +376,7 @@ func TestVerify_KeyBasedEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchReferrers: %v", err)
 	}
-	rec, err := Verify(cfg, subject.Digest.String(), result)
+	rec, err := resolveAndVerify(cfg, subject.Digest.String(), result)
 	if err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
@@ -339,7 +411,7 @@ func TestVerify_RejectsWrongKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchReferrers: %v", err)
 	}
-	rec, err := Verify(cfg, subject.Digest.String(), result)
+	rec, err := resolveAndVerify(cfg, subject.Digest.String(), result)
 	if err == nil {
 		t.Fatal("expected a signature by another key to be refused")
 	}
@@ -365,7 +437,7 @@ func TestVerify_UnsignedArtifactFails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchReferrers: %v", err)
 	}
-	if _, err := Verify(cfg, subject.Digest.String(), result); err == nil {
+	if _, err := resolveAndVerify(cfg, subject.Digest.String(), result); err == nil {
 		t.Fatal("expected an unsigned artifact to fail when verification is requested")
 	} else if !strings.Contains(err.Error(), "nothing to verify") {
 		t.Errorf("error = %q, want it to say there was nothing to verify", err)
@@ -481,7 +553,7 @@ func TestVerify_RealCosignV3Bundle(t *testing.T) {
 		Files:        []string{"manifest.json", "bundle.json"},
 	}}}
 
-	rec, err := Verify(cfg, realCosignSubject, result)
+	rec, err := resolveAndVerify(cfg, realCosignSubject, result)
 	if err != nil {
 		t.Fatalf("a real cosign v3 signature should verify: %v", err)
 	}
@@ -492,7 +564,7 @@ func TestVerify_RealCosignV3Bundle(t *testing.T) {
 	// And the binding has to be to *this* image, not merely to a well-formed
 	// bundle: the same signature must be refused under another digest.
 	other := digest.FromString("a different image entirely").String()
-	if _, err := Verify(cfg, other, result); err == nil {
+	if _, err := resolveAndVerify(cfg, other, result); err == nil {
 		t.Error("expected the signature to be refused against a different resolved digest")
 	}
 }

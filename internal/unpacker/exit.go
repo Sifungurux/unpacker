@@ -23,13 +23,15 @@ const (
 	ExitAuth         = 3 // credentials missing, wrong, or insufficient
 	ExitVerification = 4 // signature verification was requested and refused
 	ExitLimit        = 5 // a --max-* limit was exceeded
+	ExitTimeout      = 6 // --timeout ran out
 )
 
-// Sentinels for the two failures unpacker raises itself. Registry failures are
+// Sentinels for the failures unpacker raises itself. Registry failures are
 // classified from the library errors instead, below.
 var (
 	ErrLimit        = errors.New("limit exceeded")
 	ErrVerification = errors.New("verification failed")
+	ErrTimeout      = errors.New("timed out")
 )
 
 // limitErrorf builds a limit error whose message is exactly what it always
@@ -49,6 +51,9 @@ func ExitCode(err error) int {
 	switch {
 	case err == nil:
 		return ExitOK
+	// First, because running out of time surfaces as whatever was interrupted.
+	case errors.Is(err, ErrTimeout):
+		return ExitTimeout
 	case errors.Is(err, ErrVerification):
 		return ExitVerification
 	case errors.Is(err, ErrLimit):

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -111,7 +112,11 @@ func TestFetchReferrers_DownloadsAttachedArtifacts(t *testing.T) {
 		t.Errorf("referrer manifest not written: %v", err)
 	}
 
-	// result.json must describe what was written
+	// result.json must describe what was written. The caller writes it, once the
+	// run is over, so an interrupted run cannot leave a success-shaped one.
+	if err := WriteResult(cfg, result); err != nil {
+		t.Fatal(err)
+	}
 	data, err := os.ReadFile(filepath.Join(cfg.OutputDir, "result.json"))
 	if err != nil {
 		t.Fatalf("read result.json: %v", err)
@@ -181,6 +186,9 @@ func TestFetchReferrers_NoReferrersSupport(t *testing.T) {
 
 	// result.json is still written, so a consumer can tell "asked, found none"
 	// apart from "never asked"
+	if err := WriteResult(cfg, result); err != nil {
+		t.Fatal(err)
+	}
 	data, err := os.ReadFile(filepath.Join(cfg.OutputDir, "result.json"))
 	if err != nil {
 		t.Fatalf("result.json not written: %v", err)
@@ -328,6 +336,46 @@ func TestDownloadReferrer_SkipsSubjectlessReferrer(t *testing.T) {
 	}
 	if _, statErr := os.Stat(baseDir); !os.IsNotExist(statErr) {
 		t.Errorf("referrers/ exists; want nothing written for a skipped referrer")
+	}
+}
+
+// A consumer reads result.json rather than the log, so what was skipped has to
+// be in the result. Staged through the fallback tag, because a registry with
+// the referrers API would never list this one.
+func TestFetchReferrers_RecordsSkippedReferrer(t *testing.T) {
+	addr := startRegistry(t, "")
+	cfg, _ := orasTestConfig(t, pushOCIArtifact(t, addr, "test/skipped"))
+	desc := pushReferrerManifest(t, cfg, nil)
+
+	repo, err := newOrasRepository(cfg)
+	if err != nil {
+		t.Fatalf("repository: %v", err)
+	}
+	index, err := json.Marshal(ocispec.Index{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		MediaType: ocispec.MediaTypeImageIndex,
+		Manifests: []ocispec.Descriptor{desc},
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	subject := digest.FromString("the image we asked about")
+	indexDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageIndex, Digest: digest.FromBytes(index), Size: int64(len(index))}
+	if err := repo.PushReference(context.Background(), indexDesc, bytes.NewReader(index), "sha256-"+subject.Encoded()); err != nil {
+		t.Fatalf("push fallback tag: %v", err)
+	}
+
+	result, err := FetchReferrers(context.Background(), cfg, subject.String())
+	if err != nil {
+		t.Fatalf("FetchReferrers: %v", err)
+	}
+	if len(result.Referrers) != 0 {
+		t.Errorf("referrers = %+v, want none", result.Referrers)
+	}
+	want := []SkippedReferrer{{ArtifactType: "application/spdx+json", Digest: desc.Digest.String(), Reason: "no subject"}}
+	if !slices.Equal(result.SkippedReferrers, want) {
+		t.Errorf("skippedReferrers = %+v, want %+v", result.SkippedReferrers, want)
 	}
 }
 
